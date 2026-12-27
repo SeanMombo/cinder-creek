@@ -419,6 +419,8 @@ function addFuel(kind, p, body = 0, size = 1, load = 1, owner = -1) {
     damage: 0,
     kindled: false,
     active: false,
+    scorchX: 0,
+    scorchZ: 0,
     dryTarget: 0,
     started: -1,
     visits: 0,
@@ -487,7 +489,9 @@ function forestBuild(layout = baseForest, env = baseClimate) {
     trees: [],
     cells: [],
     nodes: [null],
-    bodies: [{ M: I(), free: false, fuel: [], mode: 'static', parent: 0 }],
+    bodies: [{ M: I(), free: false, fuel: [], mode: 'static', parent: 0, island: 0 }],
+    woodRevision: 0,
+    logs: [],
     time: 0,
     tick: 0,
     windX: 0,
@@ -543,6 +547,7 @@ function forestBuild(layout = baseForest, env = baseClimate) {
   woodland();
   R = rnd(seed ^ 113717);
   fineDetail();
+  sim.bodyCount = sim.bodies.length;
   setWind();
   sim.stats.total = sim.nodes.length - 1;
   sim.stats.treeCount = sim.trees.length;
@@ -611,6 +616,16 @@ function setStencil(n) {
 // radiation while a limb is moving. Empty air is represented by empty row
 // intervals. Only a one-cell halo beyond live values can heat up in one step.
 const CX = 17, CZ = 12, CW = CX * CZ, EMPTY = AX;
+// A heating front leaves an asymmetric cross-section. Integrate the
+// direction of the incoming radiation on bark before it catches.
+function radiate(n, power, dx, dz, distance) {
+  n.flux += power;
+  if (n.kind === 'trunk') {
+    const w = min(.2, power * STEP * 1.42);
+    n.scorchX += (-dx / distance - n.scorchX) * w;
+    n.scorchZ += (-dz / distance - n.scorchZ) * w;
+  }
+}
 class Air {
   constructor() {
     this.field = new Float32Array(LAYER * AY);
@@ -744,8 +759,13 @@ class Air {
         const b = nodes[edges[k]];
         if (b.active || b.displaced || b.cut || b.remaining < .001) continue;
         const along = (wx * edges[k + 1] + wz * edges[k + 2]) * ws / edges[k + 3];
-        b.flux += heat * gain * edges[k + 4] * edges[k + 5] * clamp(1 + 1.56 * along, .11, 2.65) /
-          edges[k + 6];
+        radiate(
+          b,
+          heat * gain * edges[k + 4] * edges[k + 5] * clamp(1 + 1.56 * along, .11, 2.65) / edges[k + 6],
+          edges[k + 1],
+          edges[k + 2],
+          edges[k + 3],
+        );
       }
       if (!this.dynamicCount) return;
     }
@@ -779,7 +799,13 @@ class Air {
             if (cache && !b.displaced) cache.push(j, dx, dz, q, falloff, tilt, denom);
             if (!b.active) {
               const along = (wx * dx + wz * dz) * ws / q;
-              b.flux += heat * gain * falloff * tilt * clamp(1 + 1.56 * along, .11, 2.65) / denom;
+              radiate(
+                b,
+                heat * gain * falloff * tilt * clamp(1 + 1.56 * along, .11, 2.65) / denom,
+                dx,
+                dz,
+                q,
+              );
             }
           }
         }
@@ -943,7 +969,7 @@ function combustion(dt) {
         const dx = b.p[0] - n.p[0], dz = b.p[2] - n.p[2], dy = b.p[1] - n.p[1];
         // Sever heat bridges once a limb is no longer mechanically connected.
         if ((dx * dx + dz * dz + dy * dy) > 6.72) continue;
-        if (n.body !== b.body && (sim.bodies[n.body].free || sim.bodies[b.body].free)) continue;
+        if (n.body !== b.body && sim.bodies[n.body].island !== sim.bodies[b.body].island) continue;
         b.flux += n.contact[i + 1] * n.flame * n.power;
       }
     }
@@ -1062,6 +1088,8 @@ function bone(mode, parent, a, b, r) {
     id,
     mode,
     parent,
+    baseParent: parent,
+    island: 0,
     a,
     b,
     r,
@@ -1077,43 +1105,10 @@ function bone(mode, parent, a, b, r) {
     age: 0,
     rest: 0,
     impacted: false,
-    hinge: null,
+    fracture: null,
     travel: 0,
   });
   return id;
-}
-function collar(low, high, r, node, parent) {
-  const ids = [], n = 8, axis = unit(sub(high, low));
-  const B = unit(cross(axis, [0, 0, 1])), C = cross(axis, B);
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    const a = tau * i / n;
-    out.push(madd(scale(B, sin(a) * r), C, cos(a) * r));
-  }
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    const a = madd(add(low, out[i]), axis, -.044), b = madd(add(low, out[j]), axis, -.044);
-    const c = madd(add(high, out[i]), axis, .038), d = madd(add(high, out[j]), axis, .038);
-    const u = lerp(lerp(a, b, .5), low, .27), v = lerp(lerp(c, d, .5), high, .27);
-    const body = bone('chip', parent, u, v, r * .31);
-    ids.push(body);
-    function panel(p, q, s, h, outer = false) {
-      const N = unit(cross(sub(s, p), sub(q, p))), m = [outer ? BARK : WOOD, body, outer ? .34 : .83, .2];
-      const ix = vertex(p, N, m, i / n, 0, node, 0);
-      vertex(q, N, m, (i + 1) / n, 0, node, 0);
-      vertex(s, N, m, (i + 1) / n, 1, node, 0);
-      if (h) {
-        vertex(h, N, m, i / n, 1, node, 0);
-        face(ix, ix + 1, ix + 2, ix + 3);
-      } else tri(ix, ix + 1, ix + 2);
-    }
-    panel(a, b, d, c, true);
-    panel(low, a, c, high);
-    panel(b, low, high, d);
-    panel(a, low, b);
-    panel(d, high, c);
-  }
-  return ids;
 }
 function release(b, velocity, omega) {
   if (b.free) return;
@@ -1121,6 +1116,7 @@ function release(b, velocity, omega) {
   b.free = true;
   b.moving = true;
   b.age = 0;
+  b.island = b.id;
   b.mid = lerp(b.a, b.b, .5);
   b.half = scale(sub(b.b, b.a), .5);
   b.com = by(b.M, b.mid);
@@ -1143,54 +1139,93 @@ function breakLimb(tree, br, impulse = 0) {
   if (br.length > 1.14 && br.r > .038) emitEvent('snap', p, .41 + br.r * 2.9);
   if (sim.nodes[br.wood].temp > .32) burst(p, .43, 5);
 }
-function breakTrunk(tree, fracture, force) {
+function breakTrunk(tree, h, dir, weak) {
   if (tree.fallen) return;
-  const section = fracture.index + 1;
-  const body = sim.bodies[tree.bole[section].body];
-  const pivot = fracture.pivot, tip = tree.path[tree.path.length - 1], random = sim.random;
-  const aim = unit(force);
-  const axis = unit([aim[2], 0, -aim[0]]);
-  const len = max(1.2, tip[1] - pivot[1]);
-  body.hinge = {
+  const cut = woodyPoint(tree, h), radius = woodyRadius(tree, h);
+  const seed = (tree.woodSeed ^ Math.imul(65537, Math.round(h * 1024))) >>> 0;
+  const fracture = { h, center: cut, dir, radius, seed, pieces: [] };
+  tree.breakInfo = fracture;
+  const section = clamp(ceil(h / tree.h * tree.bole.length - .48), 0, tree.bole.length - 1);
+  const body = sim.bodies[tree.crownBody];
+  // Anchor only the remaining fibres on the compression side. Once they
+  // tear, the log translates and rolls independently of its former stump.
+  const pivot = madd(cut, dir, radius * .81), len = tree.h - h;
+  const axis = unit([dir[2], 0, -dir[0]]);
+  const rng = rnd(seed), spine = [];
+  // Dense samples exist only on detached wood. Small sections can catch
+  // the tip of a stump without passing through the gaps between samples.
+  const points = ceil(len / .175);
+  for (let j = 0; j <= points; j++) {
+    const level = h + len * j / points;
+    spine.push({ p: woodyPoint(tree, level), r: max(.041, woodyRadius(tree, level)) });
+  }
+  const center = woodyPoint(tree, h + len * clamp(.36 + .08 * weak.core, .27, .48));
+  for (const key of spine) key.rel = sub(key.p, center);
+  body.fracture = {
     tree,
     pivot,
-    tip,
+    center: cut,
     axis,
     len,
     section,
-    sink: sub(fracture.low, pivot),
+    dir,
+    spine,
+    com: center,
     a: 0,
-    omega: .013,
-    drop: 0,
-    fall: 0,
-    torque: max(.026, .062 * length3(force) / max(1, len)),
-    dir: aim,
+    omega: .035,
+    spring: .062 + .065 * min(2.7, weak.load),
+    released: false,
+    twist: rng(-.49, .49),
+    tear: rng(.49, .91) + .22 * weak.core,
   };
-  sim.bodyWake = 2;
+  body.invI = 1 / max(.03, len * len * .081 + radius * radius * .51);
+  body.island = body.id;
   body.free = true;
   body.moving = true;
+  sim.bodyWake = 2;
+  // A split can occur anywhere along a thermal cell. Reparent each branch
+  // using its real attachment height, not the cell's centre.
+  for (let i = 0; i < tree.bole.length; i++) {
+    const b = sim.bodies[tree.bole[i].body];
+    b.parent = i >= section ? body.id : 0;
+    b.island = b.parent;
+  }
+  for (const br of tree.limbs) {
+    if (br.broken) continue;
+    const b = sim.bodies[br.body];
+    b.parent = br.a[1] > cut[1] ? body.id : 0;
+    b.island = b.parent;
+  }
+  for (const twig of tree.sprigs) {
+    const b = sim.bodies[twig.body];
+    b.parent = twig.a[1] > cut[1] ? body.id : 0;
+    b.island = b.parent;
+  }
+  sim.woodRevision++;
   tree.loose = true;
   tree.fallen = true;
   tree.cut = section;
-  fracture.crushed = true;
   sim.stats.fallen++;
-  emitEvent('split', pivot, .84 + tree.r);
-  burst(pivot, 1.22, 37);
-  for (let id of fracture.pieces) {
-    const f = sim.bodies[id];
-    let direction = unit(sub(f.b, pivot));
-    release(f, madd(scale(direction, random(.5, 1.73)), UP, random(-.31, 1.29)), [
-      random(-7, 7),
-      random(-7, 7),
-      random(-7, 7),
-    ]);
+  emitEvent('split', cut, .84 + tree.r);
+  burst(cut, .69 + radius * 2, 19 + floor(radius * 75));
+  const axisY = woodAxis(tree, h), X = unit(cross(axisY, [0, 0, 1])), Z = cross(X, axisY);
+  const count = clamp(ceil(28 * radius) + 2, 5, 14);
+  for (let i = 0; i < count; i++) {
+    const a = (i + rng(-.36, .36)) * tau / count, side = madd(scale(X, cos(a)), Z, sin(a));
+    const center = madd(cut, side, radius * rng(.42, 1.01)), L = radius * rng(.63, 2.23);
+    const width = radius * rng(.1, .24);
+    const lo = madd(center, axisY, -L * .44), hi = madd(madd(center, axisY, L * .56), side, .11 * L);
+    const id = bone('chip', 0, lo, hi, width);
+    const vel = madd(madd(scale(side, rng(.36, 1.82)), dir, .37), UP, rng(-.39, 1.43));
+    release(sim.bodies[id], vel, [rng(-8, 8), rng(-6, 6), rng(-8, 8)]);
+    fracture.pieces.push({ id, lo, hi, width, side });
   }
 }
 function stress(dt) {
   const wind = hypot(sim.windX, sim.windZ);
   for (const tree of sim.trees) {
     if (!tree.lit && !tree.fallen && tree.impact < .01) continue;
-    let mass = 0, mx = 0, mz = 0, drag = 0;
+    if (!tree.fallen) massMap.fill(0);
     for (const br of tree.limbs) {
       if (br.broken) continue;
       const wood = sim.nodes[br.wood];
@@ -1215,45 +1250,16 @@ function stress(dt) {
         }
       } else br.stress *= .96;
       const weight = br.weight * (.18 + .29 * br.length + leafMass) * (.43 + .57 * wood.remaining);
-      mass += weight;
-      mx += weight * (br.b[0] - tree.p[0]);
-      mz += weight * (br.b[2] - tree.p[2]);
-      drag += leafMass * max(0, br.b[1] - tree.p[1]);
+      if (!tree.fallen) addWeight(br.k, br.b, weight, leafMass + .032 * br.length);
     }
-    if (!tree.fallen) {
-      const tip = tree.path.at(-1);
-      const leanX = .5 * (tip[0] - tree.p[0]) + mx / (mass + 1);
-      const leanZ = .5 * (tip[2] - tree.p[2]) + mz / (mass + 1);
-      const sail = clamp(.042 + .0016 * drag, .05, .34);
-      const force = [
-        leanX + sim.windX * sail + .36 * cos(tree.axis),
-        0,
-        leanZ + sim.windZ * sail + .28 * sin(tree.axis),
-      ];
-      const bend = length3(force);
-      let failure = null, worst = 1.;
-      for (const joint of tree.joints) {
-        const k = joint.index, n = sim.nodes[joint.node], m = sim.nodes[tree.bole[k + 1].node];
-        const char = max(n.damage, .7 * m.damage + .3 * n.damage);
-        const core = max(.075, 1 - char * .91);
-        const wood = tree.grain * joint.strength * pow(max(.43, tree.r / .239), .86) * core * core * core;
-        const moment = (.029 + .049 * bend + .0067 * wind + .00033 * mass) * (.74 + .26 * (tree.h / 9)) *
-          (1. - k * .051);
-        const ratio = (moment + tree.impact * .39) / wood;
-        if ((char > .22 || tree.impact > .44) && ratio > worst) {
-          failure = joint;
-          worst = ratio;
-        }
-      }
-      if (failure) breakTrunk(tree, failure, force);
-    }
+    if (!tree.fallen) checkStem(tree, wind, dt);
     tree.impact *= .91;
   }
 }
 function strike(p, mag, b, water = false) {
   if (b.impacted) return;
   b.impacted = true;
-  const large = b.hinge !== null;
+  const large = b.fracture !== null;
   if (large || b.mode !== 'chip' && mag > .99) {
     sim.stats.impacts++;
     emitEvent(water ? 'splash' : large ? 'fall' : 'tap', p, clamp(mag * .115, .23, 1.48));
@@ -1273,52 +1279,173 @@ function strike(p, mag, b, water = false) {
     sim.shock = clamp(mag * .09, .36, 1.33);
     sim.shake = sim.shock;
     for (const other of sim.trees) {
-      if (other.id === b.hinge.tree.id) continue;
+      if (other.id === b.fracture.tree.id) continue;
       const d = hypot(other.p[0] - p[0], other.p[2] - p[2]);
       if (d < 1.32) other.impact += max(0, 1 - d / 1.4) * mag * .112;
     }
   }
 }
-function hingeStep(b, h) {
-  const v = b.hinge;
-  v.fall += 9.81 * h;
-  v.drop = min(1, v.drop + v.fall * h / max(.1, length3(v.sink)));
-  const leverage = sin(v.a + .063 + v.torque);
-  const gust = dot(v.dir, [sim.windX, 0, sim.windZ]);
-  v.omega += h * max(.085, (14.7 / v.len) * leverage + .059 * gust - .032 * v.omega);
-  v.a += h * v.omega;
-  const offset = scale(v.sink, v.drop);
-  let M = rot(v.axis, v.a, v.pivot, offset);
-  let contact = null;
-  for (let i = v.section + 1; i < v.tree.path.length; i++) {
-    const p = by(M, v.tree.path[i]);
-    if (aboveBanks(p[0], p[1] - v.tree.radii[i], p[2])) continue;
-    const floorY = max(.016, height(p[0], p[2]));
-    if (p[1] <= floorY + v.tree.radii[i] * .76) {
-      contact = p;
-      break;
+// Support a falling log on terrain and on previously settled timber.
+function supportHeight(x, z, radius = 0) {
+  const bank = height(x, z);
+  let top = max(.012, bank);
+  for (const log of sim.logs) {
+    if (x < log.x0 - radius || x > log.x1 + radius || z < log.z0 - radius || z > log.z1 + radius) continue;
+    for (let i = 1; i < log.samples.length; i++) {
+      const a = log.samples[i - 1], b = log.samples[i], vx = b.p[0] - a.p[0], vz = b.p[2] - a.p[2];
+      const alpha = clamp(((x - a.p[0]) * vx + (z - a.p[2]) * vz) / max(.00001, vx * vx + vz * vz));
+      const dx = x - mix(a.p[0], b.p[0], alpha), dz = z - mix(a.p[2], b.p[2], alpha);
+      const r = mix(a.r, b.r, alpha) + radius, h2 = r * r - dx * dx - dz * dz;
+      if (h2 > 0) top = max(top, mix(a.p[1], b.p[1], alpha) + sqrt(h2) - radius);
     }
   }
-  if (contact || v.a > 2.12) {
-    const impact = contact || by(M, v.tip);
-    strike(impact, v.omega * v.len, b, height(impact[0], impact[2]) < .01);
-    if (!v.tree.impacted) {
-      v.tree.impacted = true;
-      v.tree.impact = clamp(v.len * v.omega * .065, .22, .92);
-      for (let j = v.section; j < v.tree.bole.length; j += 2) {
-        const pos = by(M, v.tree.path[j]);
-        if (pos[1] > 0 && sim.nodes[v.tree.bole[j].node].temp > .25) burst(pos, .83, 13);
-      }
-    }
-    v.a = max(0, v.a - h * v.omega);
-    v.omega *= -.17;
-    M = rot(v.axis, v.a, v.pivot, offset);
-    if (abs(v.omega) < .038 || v.a < .19) {
-      b.moving = false;
-      b.asleep = true;
+  return top;
+}
+function restLog(b) {
+  const v = b.fracture;
+  b.moving = false;
+  b.asleep = true;
+  const record = { samples: [], x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity };
+  for (const s of v.spine) {
+    const p = by(b.M, s.p), r = s.r;
+    record.x0 = min(record.x0, p[0] - r);
+    record.x1 = max(record.x1, p[0] + r);
+    record.z0 = min(record.z0, p[2] - r);
+    record.z1 = max(record.z1, p[2] + r);
+    record.samples.push({ p, r });
+  }
+  sim.logs.push(record);
+}
+function impactCrown(b, p, speed) {
+  if (b.impacted) return;
+  const v = b.fracture;
+  strike(p, speed, b, height(p[0], p[2]) < .01);
+  v.tree.impacted = true;
+  v.tree.impact = clamp(speed * .078, .19, 1.29);
+  for (let i = v.section; i < v.tree.bole.length; i++) {
+    const s = v.tree.bole[i], n = sim.nodes[s.node], at = by(b.M, n.home);
+    if (n.temp < .25 || at[1] < .006) continue;
+    burst(at, .76, 9);
+    const g = sim.nodes[floorFuel(at[0], at[2])];
+    if (g && g.p[1] + v.tree.radii[i] + .24 > at[1] && !g.active && !g.cut) {
+      touchFuel(g, .34 + .26 * n.temp, 'contact');
     }
   }
-  b.M = M;
+}
+// Test the curved falling trunk against the standing portions of its
+// neighbours. Resolve the deepest contact and transfer a bounded shock.
+function stemContact(v, point, arm, r) {
+  const x = point[0], y = point[1], z = point[2];
+  for (const other of sim.trees) {
+    if (other === v.tree || abs(x - other.p[0]) > 3.4 || abs(z - other.p[2]) > 2.14) continue;
+    const h = y - other.p[1];
+    if (h < 0 || h > (other.breakInfo?.h ?? other.h)) continue;
+    const s = h / other.h * other.bole.length, i = min(other.bole.length - 1, floor(s)), w = s - i;
+    const a = other.path[i], b = other.path[i + 1];
+    const dx = x - mix(a[0], b[0], w), dz = z - mix(a[2], b[2], w);
+    const reach = r + mix(other.radii[i], other.radii[i + 1], w);
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= reach * reach) continue;
+    const d = sqrt(d2);
+    if (!v.hit || reach - d > v.hit.depth) {
+      const normal = d > .0001 ? [dx / d, 0, dz / d] : [-v.dir[2], 0, v.dir[0]];
+      v.hit = { depth: reach - d, normal, arm, other, point };
+    }
+  }
+}
+function deflectStem(b) {
+  const v = b.fracture;
+  if (!v.hit) return;
+  const { depth, normal, arm, other, point } = v.hit;
+  // A glancing blow turns a long log. Translating the whole body alone
+  // can wedge it between opposite contacts and leave it inside a stump.
+  const torque = cross(arm, normal), gain = 1 / (1 + b.invI * dot(torque, torque));
+  const move = min(depth, .105) * gain, angle = move * b.invI * length3(torque);
+  b.com = madd(b.com, normal, move);
+  if (angle > .00001) b.basis = compose(rot(unit(torque), angle, V()), b.basis);
+  const speed = dot(add(b.v, cross(b.omega, arm)), normal);
+  if (speed >= 0) return;
+  const impulse = -1.09 * speed * gain;
+  b.v = madd(b.v, normal, impulse);
+  b.omega = madd(b.omega, torque, b.invI * impulse);
+  if (speed < -1.3 && sim.time > (v.lastKnock || 0) + .24) {
+    other.impact = max(other.impact, min(.47, -.052 * speed));
+    v.lastKnock = sim.time;
+    emitEvent('tap', point, min(1.2, -speed * .135));
+  }
+}
+function crownStep(b, h) {
+  const v = b.fracture;
+  if (!v.released) {
+    const gust = dot(v.dir, [sim.windX, 0, sim.windZ]);
+    const leverage = sin(v.a + v.spring);
+    v.omega += h * max(.092, (14.7 / v.len) * leverage + gust * .042 - .046 * v.omega);
+    v.a += h * v.omega;
+    const crush = min(.11, v.tree.r * .22) * (1. - exp(-v.a * 5.));
+    b.M = rot(v.axis, v.a, v.pivot, [0, -crush, 0]);
+    if (v.a < v.tear) {
+      if (v.a < .18) return;
+      v.hit = null;
+      for (const key of v.spine) stemContact(v, by(b.M, key.p), null, key.r);
+      if (!v.hit) return;
+    }
+    v.released = true;
+    b.basis = [b.M[0], b.M[1], b.M[2], V()];
+    b.com = by(b.M, v.com);
+    b.omega = madd(scale(v.axis, v.omega), vecBy(b.M, UP), v.twist);
+    b.v = madd(cross(scale(v.axis, v.omega), sub(b.com, v.pivot)), v.dir, .41);
+  }
+  b.v[1] -= 9.81 * h;
+  b.v[0] += (sim.windX - b.v[0]) * .049 * h;
+  b.v[2] += (sim.windZ - b.v[2]) * .049 * h;
+  b.com = madd(b.com, b.v, h);
+  const rate = length3(b.omega);
+  if (rate > .0001) b.basis = compose(rot(scale(b.omega, 1 / rate), rate * h, V()), b.basis);
+  let depth = 0, limb = null, tip = null, contactSpeed = 0;
+  v.hit = null;
+  for (const q of v.spine) {
+    const arm = vecBy(b.basis, q.rel);
+    const spot = add(b.com, arm);
+    stemContact(v, spot, arm, q.r);
+    const penetration = supportHeight(spot[0], spot[2], q.r) + q.r - spot[1];
+    if (penetration > depth) {
+      depth = penetration;
+      limb = arm;
+      tip = spot;
+    }
+  }
+  deflectStem(b);
+  if (tip) {
+    const ground = height(tip[0], tip[2]), water = ground < 0;
+    b.com[1] += depth;
+    const N = water ? UP : unit([
+      height(tip[0] - .17, tip[2]) - height(tip[0] + .17, tip[2]),
+      1.06,
+      height(tip[0], tip[2] - .17) - height(tip[0], tip[2] + .17),
+    ]);
+    const vel = add(b.v, cross(b.omega, limb)), vn = dot(vel, N);
+    contactSpeed = max(0, -vn);
+    if (vn < 0) {
+      const torque = cross(limb, N),
+        impulse = -vn * (water ? 1.015 : 1.124) / (1 + b.invI * dot(torque, torque));
+      b.v = madd(b.v, N, impulse);
+      b.omega = madd(b.omega, torque, impulse * b.invI);
+      const slip = madd(vel, N, -vn);
+      const F = scale(unit(slip), -min(impulse * .49, length3(slip) * .19));
+      b.v = add(b.v, F);
+      b.omega = madd(b.omega, cross(limb, F), b.invI);
+    }
+    b.rest += h;
+    b.omega = scale(b.omega, water ? .894 : .935);
+    b.v[0] *= .965;
+    b.v[2] *= .965;
+    if (abs(b.v[1]) < .33) b.v[1] *= .81;
+  }
+  b.M = [b.basis[0], b.basis[1], b.basis[2], sub(b.com, vecBy(b.basis, v.com))];
+  if (tip) {
+    if (contactSpeed > 1.12 || b.rest > .19) impactCrown(b, tip, max(contactSpeed, 1.5));
+    if (b.rest > .35 && length3(b.v) < .15 && length3(b.omega) < .073 || b.rest > 2.24) restLog(b);
+  }
 }
 function freeStep(b, h) {
   const v = b.v;
@@ -1385,7 +1512,7 @@ function advanceBodies(dt) {
         sim.bodyWake = 2;
         b.age += dt;
         for (let sub = 0; sub < 3 && b.moving; sub++) {
-          if (b.hinge) hingeStep(b, dt / 3);
+          if (b.fracture) crownStep(b, dt / 3);
           else freeStep(b, dt / 3);
         }
       }
@@ -1527,7 +1654,7 @@ const GROUND = 0,
   ROCK = 5,
   FARFIR = 6,
   WOOD = 7,
-  SCAR = 8,
+  STEM = 8,
   IVY = 9;
 const stride = 14;
 let verts = new Float32Array(1 << 21), inds = new Uint32Array(1 << 20), vcount = 0, icount = 0;
@@ -1887,6 +2014,301 @@ function atLine(points, u) {
 }
 
 
+// ── BOLE ──
+// Positions along a tree are measured in metres above the root. Smooth
+// centreline and radius functions span the thermal cells without seams.
+function spline(a, b, c, d, t) {
+  return b + .5 * t * (c - a + t * ((2 * a - 5 * b + 4 * c - d) + t * (3 * (b - c) + d - a)));
+}
+function woodyPoint(tree, h) {
+  const path = tree.path, last = path.length - 1;
+  const x = clamp(h / tree.h) * last, k = min(last - 1, floor(x)), u = x - k;
+  const a = path[max(0, k - 1)], b = path[k], c = path[k + 1], d = path[min(last, k + 2)];
+  return [spline(a[0], b[0], c[0], d[0], u), tree.p[1] + h, spline(a[2], b[2], c[2], d[2], u)];
+}
+function woodyRadius(tree, h) {
+  const r = tree.radii, last = r.length - 1;
+  const x = clamp(h / tree.h) * last, k = min(last - 1, floor(x)), u = x - k;
+  return spline(r[max(0, k - 1)], r[k], r[k + 1], r[min(last, k + 2)], u);
+}
+function woodAxis(tree, h) {
+  const step = min(.17, tree.h * .014);
+  return unit(sub(woodyPoint(tree, h + step), woodyPoint(tree, h - step)));
+}
+function woodFuel(tree, h) {
+  return tree.bole[0].node + clamp(h / tree.h * tree.bole.length - .48, 0, tree.bole.length - 1);
+}
+function growBole(tree) {
+  const grain = tree.woodSamples;
+  tree.woodSeed = (sim.seed ^ Math.imul(tree.id + 1, 0x25fe38b)) >>> 0;
+  const random = rnd(tree.woodSeed);
+  tree.fibres = random(0, tau);
+  tree.twist = random(-.22, .22);
+  tree.core = clamp(.405 + .296 * grain[0] + .19 * (tree.r - .23) + (tree.pine ? 0 : .032), .36, .78);
+  tree.toughness = tree.grain * mix(.74, 1.31, grain[12]);
+  tree.drag = mix(.68, 1.29, grain[24]);
+  tree.stressMap = [];
+  tree.breakInfo = null;
+  tree.splitMesh = null;
+  // Sample an irregular material field throughout the load-bearing wood.
+  // These measurements represent knots and fibre strength, never mesh cuts.
+  const limit = tree.h * random(.72, .86);
+  const count = clamp(ceil(limit / .31), 12, 38);
+  for (let j = 0; j < count; j++) {
+    const h = .16 + (limit - .16) * (j + random(.06, .94)) / count;
+    const r = woodyRadius(tree, h), k = woodFuel(tree, h);
+    const crook = length3(sub(woodAxis(tree, h - .18), woodAxis(tree, h + .18)));
+    const local = clamp(random(.68, 1.24) * (1 - crook * .45), .54, 1.34);
+    const strength = tree.toughness * local * pow(max(.22, r / .24), 2.38) *
+      mix(.72, .295, sm(.08, .74, h / tree.h));
+    const fibre = tree.axis + random(-1.81, 1.81);
+    tree.stressMap.push({
+      h,
+      r,
+      center: woodyPoint(tree, h),
+      strength,
+      fuel: floor(k),
+      mix: k - floor(k),
+      core: clamp(tree.core + random(-.075, .068), .33, .78),
+      biasX: cos(fibre),
+      biasZ: sin(fibre),
+      load: 0,
+      fatigue: 0,
+      burn: 0,
+    });
+  }
+}
+
+// Compute the complete set of loads above any section in a descending pass.
+// Reused scratch space stores mass, first moments, sail area and its height.
+const massMap = new Float64Array(6 * 12);
+function addWeight(k, p, weight, area) {
+  const m = massMap, i = 6 * k;
+  m[i] += weight;
+  m[i + 1] += p[0] * weight;
+  m[i + 2] += p[2] * weight;
+  m[i + 3] += area;
+  m[i + 4] += p[1] * area;
+  m[i + 5] += p[1] * weight;
+}
+function checkStem(tree, wind, dt) {
+  const m = massMap, levels = tree.bole.length;
+  for (let k = levels - 1; k >= 0; k--) {
+    const n = sim.nodes[tree.bole[k].node];
+    const r = (tree.radii[k] + tree.radii[k + 1]) * .5, deep = tree.core + (1 - tree.core) * n.remaining;
+    addWeight(
+      k,
+      n.home,
+      3.7 * pow(r / .24, 2) * tree.h / levels * (.53 + .47 * deep),
+      r * tree.h / levels * .48,
+    );
+    const offset = 6 * k;
+    for (let d = 0; d < 6; d++) m[offset + d] += m[offset + 6 + d];
+  }
+  let worst = -1, score = 1, fx = 0, fz = 0;
+  const map = tree.stressMap;
+  for (let j = 0; j < map.length; j++) {
+    const part = map[j], p = part.center;
+    const n = sim.nodes[part.fuel], u = part.mix, b = u > 0 ? sim.nodes[part.fuel + 1] : n;
+    const damage = mix(n.damage, b.damage, u), temp = mix(n.temp, b.temp, u);
+    if (damage < .30 && tree.impact < .38) {
+      part.load = 0;
+      continue;
+    }
+    // Integrate local heating. A brief surface flash does less damage
+    // to the load-bearing heartwood than a sustained, dry burn.
+    const wet = mix(n.wet, b.wet, u);
+    const rate = sm(.72, 1.92, temp) * (1 - .62 * wet);
+    part.burn = clamp(part.burn + dt * rate * (.077 + .028 * damage) * (.28 / (part.r + .067)));
+    const s = part.h / tree.h * levels, i = 6 * floor(s), f = s - floor(s);
+    const mass = mix(m[i], m[i + 6], f);
+    const rx = mix(m[i + 1], m[i + 7], f) - mass * p[0];
+    const rz = mix(m[i + 2], m[i + 8], f) - mass * p[2];
+    const lever = max(0, mix(m[i + 5], m[i + 11], f) - mass * p[1]);
+    const sail = max(0, mix(m[i + 4], m[i + 10], f) - p[1] * mix(m[i + 3], m[i + 9], f));
+    const breeze = tree.drag * sail * (.00014 + .00028 * wind);
+    const asymmetry = .00091 * lever * (.36 + damage);
+    const faceX = mix(n.scorchX, b.scorchX, u), faceZ = mix(n.scorchZ, b.scorchZ, u);
+    const torqueX = .0081 * rx + sim.windX * breeze + asymmetry * (.72 * part.biasX + 1.19 * faceX);
+    const torqueZ = .0081 * rz + sim.windZ * breeze + asymmetry * (.72 * part.biasZ + 1.19 * faceZ);
+    const load = hypot(torqueX, torqueZ) + .00028 * lever + .00058 * mass + tree.impact * .024 * mass;
+    const core = max(.23, 1. - (1. - part.core) * (.72 * min(1, damage / .81) + .28 * part.burn));
+    const resistance = part.strength * core * core * core * (1. - .09 * rate);
+    part.load = load / max(.00001, resistance);
+    // Persistent overload tears fibres. Small gusts can pass without failure.
+    const overstress = max(0, part.load - .81);
+    part.fatigue = clamp(
+      part.fatigue + dt * (overstress * 1.17 - .13 * (1 - sm(.52, .95, part.load))),
+      0,
+      2.,
+    );
+    const stress = min(part.load * .61, 1.24) + .41 * part.fatigue;
+
+    if (stress > score && part.fatigue > .12) {
+      score = stress;
+      worst = j;
+      fx = torqueX;
+      fz = torqueZ;
+    }
+  }
+  if (worst < 0) return;
+  const weak = map[worst], below = map[max(0, worst - 1)], above = map[min(map.length - 1, worst + 1)];
+  // Interpolate a continuous rupture site from the stress gradient. Even a
+  // change in wind on the same tree can shift the plane of the split.
+  const left = below.load || 0, right = above.load || 0;
+  const bias = (right - left) / max(.001, left + right + weak.load);
+  const h = clamp(weak.h + bias * .42 * (above.h - below.h), .12, tree.h - .41);
+  // As the compression face gives way, the curvature of the remaining
+  // upper stem and the weaker side of the grain introduce a sideways roll.
+  // A strong gust dominates this effect. No direction is drawn at break time.
+  const drive = hypot(fx, fz) > .00001 ? unit([fx, 0, fz]) : [weak.biasX, 0, weak.biasZ];
+  const sideways = [-drive[2], 0, drive[0]], lean = sub(tree.path.at(-1), weak.center);
+  const weakness = sim.nodes[weak.fuel];
+  const cant = dot(lean, sideways) / (.25 + tree.r) +
+    .56 * (weak.biasX * sideways[0] + weak.biasZ * sideways[2]);
+  const peel = weakness.scorchX * sideways[0] + weakness.scorchZ * sideways[2];
+  const yaw = .94 * clamp(cant + .8 * peel, -1.45, 1.45) / (1 + .32 * wind);
+  const dir = madd(scale(drive, cos(yaw)), sideways, sin(yaw));
+  breakTrunk(tree, h, dir, weak);
+}
+
+
+// ── BARK ──
+// The standing trunk is ONE indexed surface. There is no seam between fuel
+// samples, no interior faces, no join sleeves and no exposed end grain.
+// Only a failed stem gets new jagged edges, end faces and detached slivers.
+function trunkGeometry(tree, fracture) {
+  const V = [], F = [], sides = tree.foreground ? 14 : 10;
+  const steps = clamp(ceil(tree.h * 2.86), 21, 38), pitch = tree.h / steps;
+  const noiseSeed = tree.woodSamples;
+  const put = (p, n, kind, body, tone, width, x, y, fuel, z) => {
+    const i = V.length / stride;
+    V.push(p[0], p[1], p[2], n[0], n[1], n[2], kind, body, tone, width, x, y, fuel, z);
+    return i;
+  };
+  function strip(a, b) {
+    for (let j = 0; j < sides; j++) {
+      const k = (j + 1) % sides;
+      F.push(a + j, a + k, b + k, a + j, b + k, b + j);
+    }
+  }
+  // Intact bark interpolates heat across cells. Once severed, sample
+  // only the fuel that travels with the corresponding piece of wood.
+  function surfaceFuel(h, body) {
+    const fuel = woodFuel(tree, h);
+    if (!fracture) return fuel;
+    const first = tree.bole[0].node;
+    return body ? max(first + tree.cut, fuel) : min(first + max(0, tree.cut - 1), fuel);
+  }
+  function frameAt(h) {
+    const center = woodyPoint(tree, h), axis = woodAxis(tree, h);
+    const X = unit(cross(axis, [0, 0, 1])), Z = cross(X, axis);
+    return { center, axis, X, Z, r: woodyRadius(tree, h) };
+  }
+  function ring(height, body, jagged = false) {
+    const first = V.length / stride, frame = jagged ? null : frameAt(height), rim = [];
+    for (let j = 0; j < sides; j++) {
+      const h = jagged ? height[j] : height;
+      const { center, axis, X, Z, r } = frame || frameAt(h);
+      const fuel = surfaceFuel(h, body);
+      const theta = tree.fibres + j * tau / sides;
+      const a = theta + tree.twist * h * .31 + .032 * sin(1.35 * h + tree.axis);
+      const radial = madd(scale(X, cos(a)), Z, sin(a));
+      const u = clamp(h / tree.h) * 10, k = min(9, floor(u)), i = 3 + k * 11 + (j % 11);
+      const broad = mix(noiseSeed[i], noiseSeed[i + 11], sm(0, 1, u - k));
+      const flute = 1 + .047 * cos(3 * theta + .29 * h) + .064 * (broad - .5) +
+        .034 * sin(7 * theta + tree.axis);
+      const bark = madd(center, radial, r * flute);
+      const N = unit(madd(radial, axis, .036 + .22 * exp(-h * 3.4)));
+      put(bark, N, STEM, body, tree.tone, r, cos(theta), sin(theta), fuel, h + tree.axis);
+      if (jagged) rim.push(bark);
+    }
+    return { first, rim };
+  }
+  // Add triangles at a tear only. The woody inner faces run along the grain.
+  function face(a, b, c, tone, body, fuel, material = 2) {
+    const N = unit(cross(sub(b, a), sub(c, a)));
+    const first = put(a, N, WOOD, body, tone, material, 0, 0, fuel, 0);
+    put(b, N, WOOD, body, tone, material, 0, 0, fuel, 0);
+    put(c, N, WOOD, body, tone, material, 0, 0, fuel, 0);
+    F.push(first, first + 1, first + 2);
+  }
+  function splitFace(rim, body, side, rand) {
+    const point = fracture.center, dir = woodAxis(tree, fracture.h), r = fracture.radius;
+    const fuel = Math.round(surfaceFuel(fracture.h, body));
+    const core = madd(point, dir, side * .079 * r);
+    const inner = rim.map((p, j) => {
+      const root = lerp(core, p, rand(.47, .74));
+      return madd(root, dir, side * r * ((j % 3 === 0 ? -.61 : .06) + rand(-.21, .14)));
+    });
+    for (let j = 0; j < sides; j++) {
+      const i = (j + 1) % sides;
+      const tone = rand(.26, .83);
+      face(rim[j], rim[i], inner[i], tone, body, fuel);
+      face(rim[j], inner[i], inner[j], tone * .86, body, fuel);
+      face(inner[i], inner[j], core, rand(.26, .61), body, fuel);
+    }
+  }
+  const base = ring(-.12, 0);
+  let last = base.first;
+  if (!fracture) {
+    for (let i = 0; i <= steps; i++) {
+      const row = ring(i * pitch, 0);
+      strip(last, row.first);
+      last = row.first;
+    }
+  } else {
+    const rand = rnd(fracture.seed ^ 9531), h = fracture.h, r = fracture.radius;
+    const extent = min(1.47 * r + .047, .68 * h, .61 * (tree.h - h));
+    const tear = [];
+    const { X, Z } = frameAt(h);
+    for (let j = 0; j < sides; j++) {
+      const a = tree.fibres + j * tau / sides + tree.twist * h * .31;
+      const compression = dot(madd(scale(X, cos(a)), Z, sin(a)), fracture.dir);
+      const tooth = rand(-.47, .47) - .23 * compression + ((j % 3) === 1 ? .3 : -.07);
+      tear.push(h + clamp(tooth, -.91, .91) * extent);
+    }
+    for (let i = 0; i * pitch < h - extent; i++) {
+      const row = ring(i * pitch, 0);
+      strip(last, row.first);
+      last = row.first;
+    }
+    const stump = ring(tear.map((v) => v - .007), 0, true);
+    strip(last, stump.first);
+    splitFace(stump.rim, 0, -1, rand);
+    const top = ring(tear.map((v) => v + .007), tree.crownBody, true);
+    splitFace(top.rim, tree.crownBody, 1, rand);
+    last = top.first;
+    for (let i = ceil((h + extent) / pitch); i <= steps; i++) {
+      const row = ring(i * pitch, tree.crownBody);
+      strip(last, row.first);
+      last = row.first;
+    }
+    const fuel = Math.round(woodFuel(tree, h));
+    for (const chip of fracture.pieces) {
+      const { id, lo, hi, width, side } = chip;
+      const tangent = unit(cross(side, sub(hi, lo))), center = lerp(lo, hi, .28);
+      const a = madd(center, tangent, width),
+        b = madd(center, tangent, -width),
+        c = madd(center, side, .83 * width);
+      face(a, b, hi, .25, id, fuel, 3);
+      face(a, hi, c, .58, id, fuel, 3);
+      face(c, hi, b, .43, id, fuel, 3);
+      face(lo, b, a, .47, id, fuel, 3);
+      face(lo, a, c, .19, id, fuel, 3);
+      face(lo, c, b, .34, id, fuel, 3);
+    }
+  }
+  return { vertices: new Float32Array(V), indices: new Uint16Array(F), sides };
+}
+function surfaceFor(tree) {
+  if (tree.breakInfo) {
+    return tree.splitMesh || (tree.splitMesh = trunkGeometry(tree, tree.breakInfo));
+  }
+  return tree.intactMesh || (tree.intactMesh = trunkGeometry(tree, null));
+}
+
+
 // ── TREES ──
 // All trees are built from load-bearing segments, burnable limbs and leaf
 // clusters. The seed chooses architecture and wood quality, never a fire time.
@@ -1970,7 +2392,9 @@ function makeTree(x, z, h, r, pine, foreground = false, back = false) {
     radii: [],
     bole: [],
     limbs: [],
-    joints: [],
+    sprigs: [],
+    woodSamples: [],
+    breakInfo: null,
     fallen: false,
     lit: false,
     impacted: false,
@@ -1988,6 +2412,9 @@ function makeTree(x, z, h, r, pine, foreground = false, back = false) {
     tree.path.push(add(p, [X, h * u, Z]));
     tree.radii.push(r * pow(1 - u * .981, pine ? .78 : .62) * (k ? 1 : 1.4) * R(.93, 1.06));
   }
+  // The support body owns the crown only after a rupture. Intact trees
+  // draw one uninterrupted tube of bark independent of the heat samples.
+  tree.crownBody = bone('crown', 0, p, tree.path[nodes], r);
   for (let k = 0; k < nodes; k++) {
     const a = tree.path[k], b = tree.path[k + 1], radius = tree.radii[k];
     const parent = k ? tree.bole[k - 1].body : 0;
@@ -2007,33 +2434,10 @@ function makeTree(x, z, h, r, pine, foreground = false, back = false) {
       connect(g, node, 1.38, 1.45);
       roots(p, r, node, tone);
     }
-    const cut = k === 0 || k === 2 || k === 4;
-    let end = b;
-    if (cut) {
-      end = lerp(a, b, .63);
-      const pieces = collar(end, b, tree.radii[k + 1], node, body);
-      tree.joints.push({
-        index: k,
-        node,
-        pieces,
-        low: end,
-        pivot: b,
-        strength: R(.71, 1.27),
-        crushed: false,
-      });
-    }
-    const mid = madd(lerp(a, end, .53), radial(phase + k * 2.3, .062 * radius), 1);
-    wood(
-      [a, mid, end],
-      [radius * 1.035, mix(radius, tree.radii[k + 1], .53), tree.radii[k + 1] * 1.025],
-      body,
-      node,
-      0,
-      9,
-      tone,
-      cut,
-    );
   }
+  // Keep the existing seed layouts. Three wood traits and an 11 by 11
+  // grain field use the same part of the seed stream as the original bark.
+  for (let j = 0; j < 124; j++) tree.woodSamples.push(R());
   if (pine) pineCrown(tree, back);
   else broadCrown(tree, back);
   for (let j = 0; j < 9; j++) {
@@ -2041,9 +2445,12 @@ function makeTree(x, z, h, r, pine, foreground = false, back = false) {
     const s = lerp(tree.path[k], tree.path[k + 1], R(.0, .95)),
       q = add(s, radial(a, R(.27, 1.19), R(-.23, .45)));
     const m = madd(lerp(s, q, .4), UP, -.11);
-    wood([s, m, q], [r * .21, r * .13, .009], seg.body, seg.node, 0, 5, tone);
-    wood([m, add(m, radial(a + .57, .23, .19))], [.033, .007], seg.body, seg.node, 0, 3, tone);
+    const stub = bone('stub', seg.body, s, q, r * .13);
+    tree.sprigs.push({ a: s, body: stub });
+    wood([s, m, q], [r * .21, r * .13, .009], stub, seg.node, 0, 5, tone);
+    wood([m, add(m, radial(a + .57, .23, .19))], [.033, .007], stub, seg.node, 0, 3, tone);
   }
+  growBole(tree);
   return tree;
 }
 function pineCrown(tree, back) {
@@ -2061,8 +2468,9 @@ function pineCrown(tree, back) {
         q = add(o, radial(a, radius, v1 * radius));
       const thick = r * R(.19, .38) * (1.15 - t * .84);
       if (R() < (back ? .28 : .094)) {
-        const s = tree.bole[k];
-        wood([o, m, q], [thick, thick * .7, .008], s.body, s.node, 0, 4, tone);
+        const s = tree.bole[k], stub = bone('stub', s.body, o, q, thick);
+        tree.sprigs.push({ a: o, body: stub });
+        wood([o, m, q], [thick, thick * .7, .008], stub, s.node, 0, 4, tone);
         continue;
       }
       const b = limb(tree, k, o, q, thick);
@@ -2353,13 +2761,16 @@ function forkStand(w) {
   const trees = w.trees.map((t) => ({
     ...t,
     limbs: t.limbs.map((b) => ({ ...b })),
-    joints: t.joints.map((q) => ({ ...q })),
+    stressMap: t.stressMap.map((v) => ({ ...v })),
   }));
   return { ...w, cells, nodes, bodies, trees, layout: { ...w.layout }, airflow: new Air() };
 }
 function rewind(w, conditions) {
   const { seed, nodes, trees, bodies, cells } = w;
   w.env = { ...conditions };
+  bodies.length = w.bodyCount;
+  if (w.stats.fallen) w.woodRevision++;
+  w.logs = [];
   w.time = 0;
   w.tick = 0;
   w.ever = false;
@@ -2414,6 +2825,7 @@ function rewind(w, conditions) {
   for (let i = 1; i < nodes.length; i++) {
     const n = nodes[i];
     n.p = n.home;
+    n.scorchX = n.scorchZ = 0;
     if (n.displaced) setStencil(n);
     n.remaining = 1;
     n.wet = n.dryTarget = wetFor(n, conditions.moisture);
@@ -2448,10 +2860,11 @@ function rewind(w, conditions) {
       b.impacted =
       b.asleep =
         false;
-    b.age = b.rest = 0;
-    b.hinge = null;
+    b.age = b.rest = b.island = 0;
+    b.fracture = null;
     b.M = M;
     b.prev = M;
+    b.parent = b.baseParent;
   }
   for (const tree of trees) {
     tree.impact = 0;
@@ -2465,7 +2878,13 @@ function rewind(w, conditions) {
       limb.broken = false;
       limb.stress = 0;
     }
-    for (const j of tree.joints) j.crushed = false;
+    tree.breakInfo = null;
+    tree.splitMesh = null;
+    for (const probe of tree.stressMap) {
+      probe.load = 0;
+      probe.fatigue = 0;
+      probe.burn = 0;
+    }
   }
   setWind();
 }
@@ -2606,11 +3025,12 @@ function vao(layout, vertices = null, indices = null, instanced = false) {
     off += 4 * n;
     if (instanced) gl.vertexAttribDivisor(i, 1);
   });
+  const elements = indices ? gl.createBuffer() : null;
   if (indices) {
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, elements);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
   }
-  return { obj, buffer, n: indices?.length || 0 };
+  return { obj, buffer, indices: elements, n: indices?.length || 0 };
 }
 // A tileable, trilinear random field. Independent channels drive transport and erosion.
 function volumeNoise() {
@@ -3534,6 +3954,7 @@ function shadowRender(t) {
       gl.bindVertexArray(mesh.obj);
       shadowPlanes(lightMatrix);
       drawChunks();
+      drawTrunks();
     }
     lamps[i] = V();
     masses[i] = 0;
@@ -3616,6 +4037,12 @@ void main(){
   vec3 p=M*P+origin.xyz;
   int fuel=int(st.z+.5);
   thermal=texelFetch(condition,ivec2(fuel&127,fuel>>7),0);
+  if(type==8){
+    int k=int(floor(st.z));
+    vec4 lower=texelFetch(condition,ivec2(k&127,k>>7),0);
+    vec4 upper=texelFetch(condition,ivec2((k+1)&127,(k+1)>>7),0);
+    thermal=mix(lower,upper,fract(st.z));
+  }
   separated=origin.w;
   if(type==1&&material.w<.039){
     float alive=1.-smoothstep(.49,.91,thermal.x);
@@ -3673,10 +4100,13 @@ void main(){
     if(type==4||type==3)c+=vec3(.027,.044,.018)*m;
     if(type==6)c=mix(vec3(.062,.058,.125),vec3(.258,.165,.255),band(sat(shade+(bit.r-.4)*.34),6.));
     if(type==9)c*=.85;
-  }else if(type==1){
+  }else if(type==1||type==8){
+    // Cylindrical fibre coordinates wrap around the trunk. The noise and
+    // charcoal veining have a single origin from the roots to the leader.
     vec2 q=card.xy;
-    float vein=fb(vec3(q.x*18.,q.y*1.43,.8));
-    float bark=n(vec3(42.*q.x+vein,q.y*2.5,.1));
+    vec3 grain=type==8?vec3(q*3.35,card.w*1.08):vec3(q.x*18.,q.y*1.43,.8);
+    float vein=fb(grain);
+    float bark=n(type==8?vec3(q*7.4+vein,card.w*2.06):vec3(42.*q.x+vein,q.y*2.5,.1));
     float slash=step(.75,bark)*step(.54,vein);
     float split=1.-smoothstep(.245,.366,vein*.67+bark*.33);
     shade=band(sat(.31+.32*light+variation*.52+.61*(vein-.42)+slash*.24-split*.24),6.);
@@ -3684,7 +4114,7 @@ void main(){
     float scales=fb(p*vec3(4.3,2.5,6.))+n(p*13.)*.23;
     if(scales>.75&&N.y>-.1)c+=vec3(.011,.056,.048)*smoothstep(.72,.89,scales);
     burn=smoothstep(.017,.36,loss);
-    float coal=n(vec3(q.x*12.8,q.y*3.5,t*.97))+n(p*6.)*.42;
+    float coal=n(type==8?grain*1.21+vec3(.0,t*.59,t*.31):vec3(q.x*12.8,q.y*3.5,t*.97))+n(p*6.)*.42;
     heat=clamp(split*1.44+.49*smoothstep(.82,.99,coal),0.,1.4)*(.54+.66*coal);
     heat*=glow;
   }else if(type==5){
@@ -3694,11 +4124,12 @@ void main(){
     if(r>.625&&N.y>.49)c=mix(c,vec3(.128,.221,.199),.68);
   }else if(type==7){
     shade=.85;c=vec3(.39,.195,.138);
-    if(mat.w<.5){
-      if(separated<.5)discard;
+    if(mat.w>1.5){
       float coal=fb(localPos*vec3(24.,6.,24.));
-      heat=(.41+1.17*coal)*glow;
-      c=vec3(.132,.051,.074);
+      shade=mat.z;
+      heat=(.27+coal+mat.z*.45)*glow;
+      c=mix(vec3(.087,.043,.072),vec3(.39,.205,.134),shade*coal);
+      burn=loss*.51;
     }
   }else {
     float g=fb(p*vec3(1.52,4.,2.18));
@@ -3718,7 +4149,7 @@ void main(){
   vec3 sunDir=normalize(vec3(-.31,.27,-1.));
   float rim=pow(1.-abs(dot(normalize(eye-pos),N)),3.)*max(dot(N,sunDir)+.38,0.);
   c+=mix(vec3(.27,.104,.073),vec3(.112,.064,.077),burn)*rim;
-  if(type==1)c+=vec3(.051,.06,.083)*burn*band(sat(.54*N.y+.29*N.x+.24),4.);
+  if(type==1||type==8)c+=vec3(.051,.06,.083)*burn*band(sat(.54*N.y+.29*N.x+.24),4.);
   if(plant)c+=vec3(.076,.016,.0)*smoothstep(.59,1.,warmAir)*(1.-burn);
   vec4 lum=lighting(pos);
   float energy=1.-exp(-lum.w*.154);
@@ -4202,6 +4633,53 @@ function drawChunks() {
 }
 
 
+// ── TRUNK-DRAW ──
+// One additional draw for all trunks. Changing fire intensity only updates
+// the existing fuel texture. A new stand or actual fracture rebuilds the GPU
+// batch from cached trunk surfaces, and Compare keeps each world's cuts local.
+const trunkBatches = [null, null];
+function releaseTrunks(slot) {
+  const prior = trunkBatches[slot];
+  if (!prior) return;
+  gl.deleteVertexArray(prior.obj);
+  gl.deleteBuffer(prior.indices);
+  gl.deleteBuffer(prior.buffer);
+  trunkBatches[slot] = null;
+}
+function prepareTrunks() {
+  const slot = sim === dualWorld ? 1 : 0;
+  const prior = trunkBatches[slot];
+  if (prior && prior.owner === sim && prior.revision === sim.woodRevision) return;
+  releaseTrunks(slot);
+  if (!sim.trees.length) return;
+  const geo = sim.trees.map(surfaceFor);
+  let v = 0, j = 0;
+  for (const g of geo) {
+    v += g.vertices.length;
+    j += g.indices.length;
+  }
+  const vertices = new Float32Array(v), indices = new Uint32Array(j);
+  v = j = 0;
+  for (const g of geo) {
+    vertices.set(g.vertices, v);
+    const start = v / stride;
+    for (const k of g.indices) indices[j++] = start + k;
+    v += g.vertices.length;
+  }
+  const mesh = vao([3, 3, 4, 4], vertices, indices);
+
+  mesh.owner = sim;
+  mesh.revision = sim.woodRevision;
+  trunkBatches[slot] = mesh;
+}
+function drawTrunks() {
+  const mesh = trunkBatches[sim === dualWorld ? 1 : 0];
+  if (!mesh) return;
+  gl.bindVertexArray(mesh.obj);
+  gl.drawElements(gl.TRIANGLES, mesh.n, gl.UNSIGNED_INT, 0);
+}
+
+
 // ── RENDER ──
 // The two state textures are the complete bridge from the solver to the mesh.
 // A body occupies four texels. One fuel texel stores depletion, glow, heat and water.
@@ -4234,7 +4712,7 @@ function uploadForest(reuse) {
   }
   if (!reuse) {
     mesh = vao([3, 3, 4, 4], verts.subarray(0, vcount * stride), buildChunks());
-    mesh.indices = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+
     // The mesh is resident on the GPU. A replay only needs the live state.
     verts = null;
     inds = null;
@@ -4344,6 +4822,7 @@ function camera(mirror) {
   };
 }
 function render() {
+  prepareTrunks();
   uploadState();
   smokeAndLight();
   shadowRender(sim.time);
@@ -4368,6 +4847,7 @@ function render() {
     gl.bindVertexArray(mesh.obj);
     cameraPlanes(cam, 0, high);
     drawChunks();
+    drawTrunks();
     gl.disable(gl.DEPTH_TEST);
     if (mirror < 0) {
       bind(mirrorMotes);
@@ -5095,6 +5575,7 @@ function pairSettings() {
   if (dualWorld) {
     showRef = traceNow(dualWorld);
     refPinned = false;
+    releaseTrunks(1);
     dualWorld = null;
     lockWeather = null;
     wakeFrame(true);
