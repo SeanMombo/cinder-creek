@@ -188,6 +188,20 @@ body.clean .strip{display:none}
 @media(min-width:1248px) and (max-height:799px){
 #inspector>section{padding-top:10px;padding-bottom:10px}
 }
+.highlight-layer{position:absolute;display:block;left:0;top:0;pointer-events:none;image-rendering:pixelated;transform-origin:0 0;dynamic-range-limit:no-limit}
+#displayHead{justify-content:space-between}
+#displayStatus{font:11px/1.55 var(--mono);color:#bcb5b6}
+#displayStatus b{font-weight:500;color:var(--orange)}
+header #rangeToggle{padding:0 9px;font:600 12px var(--mono);letter-spacing:.04em;border:1px solid #413946}
+header #rangeToggle[data-on=true]{border-color:#80472b;color:#ffb981}
+header h1,header .kicker,header button{white-space:nowrap}
+@media(max-width:890px),(min-width:1024px) and (max-width:1199px) and (min-resolution:1.19dppx){
+ header .kicker{display:none}
+}
+@media(min-width:1024px) and (max-width:1080px) and (min-resolution:1.19dppx){
+ header{gap:7px;padding:0 15px}
+}
+@media(max-width:565px){header #rangeToggle{display:none}}
 </style>
 </head>
 <body>
@@ -202,6 +216,7 @@ body.clean .strip{display:none}
 <h1>Cinder Creek</h1><span class="kicker">Fire simulator</span><span class="space"></span>
 <button id="duel" title="Restart with two matching forests and compare conditions (B)" data-icon="split" aria-label="Compare two forests"><span>Compare</span></button>
 <button id="track" title="Follow the fire (C)" aria-label="Follow the fire" data-icon="track"><span>Follow fire</span></button>
+<button id="rangeToggle" hidden aria-label="HDR highlights" aria-pressed="false">HDR</button>
 <button id="sound" title="Enable sound (M)" aria-label="Enable sound" data-icon="muted"></button>
 <button id="clean" title="Hide controls (H)" aria-label="Hide controls" data-icon="clean"></button>
 <button id="full" title="Fullscreen (F)" aria-label="Fullscreen" data-icon="full"></button>
@@ -278,6 +293,10 @@ body.clean .strip{display:none}
 <canvas id="chart" width="540" height="148" aria-label="Fuel consumed over time"></canvas>
 <div id="chartLabel">Restart to compare conditions on this seed.</div>
 </section>
+<section>
+<div id="displayHead" class="section-head"><h2><label for="displayMode">Dynamic range</label></h2><select id="displayMode" aria-describedby="displayStatus"><option value="auto">Auto</option><option value="sdr">SDR only</option></select></div>
+<div id="displayStatus" role="status"><b id="rangeLabel">SDR</b> · <span id="rangeDetail">Checking the display…</span></div>
+</section>
 </aside>
 <button id="exitClean" title="Show controls" data-icon="clean" aria-label="Show controls"></button>
 <div id="guide" hidden>
@@ -288,6 +307,7 @@ body.clean .strip{display:none}
 <p><b>Grow</b> rebuilds a forest from its seed and layout. Weather changes take effect while it burns. Restart to try the same forest under new conditions. Pick <b>Unlit</b> under the seed to choose your own first spark.</p>
 <p>Click a tree or the ground to light it. Paint on the map to treat a larger area. Water cools the whole column. Clearing removes grass and shrubs, leaving a gap that branches and embers can still cross.</p>
 <dl><dt>Compare / settings</dt><dd>B / P</dd><dt>Pause / single step</dt><dd>Space / .</dd><dt>Restart / random forest</dt><dd>R / N</dd><dt>View, ignite, douse, clear</dt><dd>0 · 1 · 2 · 3</dd><dt>Orbit / zoom / recenter</dt><dd>Drag / wheel / 0</dd><dt>Follow fire / change speed</dt><dd>C / T</dd><dt>Pixel size / auto</dt><dd>− + / A</dd><dt>Sound / save picture</dt><dd>M / S</dd><dt>Clean view / fullscreen</dt><dd>H / F</dd></dl>
+<p><b>Dynamic range</b> in the side panel uses HDR for bright highlights when your browser and screen support it. Choose <b>SDR only</b> to turn it off. Saved PNGs use SDR.</p>
 <p class="subdued">An interactive art simulation. Weather and material values are relative game settings.</p>
 </section>
 </div>
@@ -1084,6 +1104,8 @@ function tick() {
 function bone(mode, parent, a, b, r) {
   const id = sim.bodies.length;
   if (id >= MAX_BODIES) throw Error('Forest exceeds body capacity');
+  const stick = mode === 'limb' || mode === 'chip';
+  const half = stick ? scale(sub(b, a), .5) : null;
   sim.bodies.push({
     id,
     mode,
@@ -1093,6 +1115,9 @@ function bone(mode, parent, a, b, r) {
     a,
     b,
     r,
+    mid: stick ? lerp(a, b, .5) : null,
+    half,
+    probes: stick ? max(2, ceil(length3(half) / .11)) : 0,
     M: I(),
     prev: I(),
     free: false,
@@ -1117,8 +1142,6 @@ function release(b, velocity, omega) {
   b.moving = true;
   b.age = 0;
   b.island = b.id;
-  b.mid = lerp(b.a, b.b, .5);
-  b.half = scale(sub(b.b, b.a), .5);
   b.com = by(b.M, b.mid);
   b.basis = b.M.slice(0, 3).concat([V()]);
   b.invI = 1 / max(.009, dot(b.half, b.half) / 3 + .53 * b.r * b.r);
@@ -1286,7 +1309,7 @@ function strike(p, mag, b, water = false) {
   }
 }
 // Support a falling log on terrain and on previously settled timber.
-function supportHeight(x, z, radius = 0) {
+function supportHeight(x, z, radius = 0, point = null, arm = null, v = null) {
   const bank = height(x, z);
   let top = max(.012, bank);
   for (const log of sim.logs) {
@@ -1296,15 +1319,21 @@ function supportHeight(x, z, radius = 0) {
       const alpha = clamp(((x - a.p[0]) * vx + (z - a.p[2]) * vz) / max(.00001, vx * vx + vz * vz));
       const dx = x - mix(a.p[0], b.p[0], alpha), dz = z - mix(a.p[2], b.p[2], alpha);
       const r = mix(a.r, b.r, alpha) + radius, h2 = r * r - dx * dx - dz * dz;
-      if (h2 > 0) top = max(top, mix(a.p[1], b.p[1], alpha) + sqrt(h2) - radius);
+      if (h2 <= 0) continue;
+      const axisY = mix(a.p[1], b.p[1], alpha);
+      const dy = point ? point[1] - axisY : Infinity;
+      // Only the upper face of an existing log can support new timber.
+      // Pushing a side impact onto the top would launch the entire tree.
+      if (dy < r * .57) {
+        if (dy * dy < h2) sideContact(v, point, arm, dx, dz, sqrt(r * r - dy * dy), null);
+      } else top = max(top, axisY + sqrt(h2) - radius);
     }
   }
   return top;
 }
 function restLog(b) {
   const v = b.fracture;
-  b.moving = false;
-  b.asleep = true;
+  sleepWood(b);
   const record = { samples: [], x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity };
   for (const s of v.spine) {
     const p = by(b.M, s.p), r = s.r;
@@ -1344,13 +1373,16 @@ function stemContact(v, point, arm, r) {
     const a = other.path[i], b = other.path[i + 1];
     const dx = x - mix(a[0], b[0], w), dz = z - mix(a[2], b[2], w);
     const reach = r + mix(other.radii[i], other.radii[i + 1], w);
-    const d2 = dx * dx + dz * dz;
-    if (d2 >= reach * reach) continue;
-    const d = sqrt(d2);
-    if (!v.hit || reach - d > v.hit.depth) {
-      const normal = d > .0001 ? [dx / d, 0, dz / d] : [-v.dir[2], 0, v.dir[0]];
-      v.hit = { depth: reach - d, normal, arm, other, point };
-    }
+    sideContact(v, point, arm, dx, dz, reach, other);
+  }
+}
+function sideContact(v, point, arm, dx, dz, reach, other) {
+  const d2 = dx * dx + dz * dz;
+  if (d2 >= reach * reach) return;
+  const d = sqrt(d2);
+  if (!v.hit || reach - d > v.hit.depth) {
+    const normal = d > .0001 ? [dx / d, 0, dz / d] : [-v.dir[2], 0, v.dir[0]];
+    v.hit = { depth: reach - d, normal, arm, other, point };
   }
 }
 function deflectStem(b) {
@@ -1368,11 +1400,53 @@ function deflectStem(b) {
   const impulse = -1.09 * speed * gain;
   b.v = madd(b.v, normal, impulse);
   b.omega = madd(b.omega, torque, b.invI * impulse);
-  if (speed < -1.3 && sim.time > (v.lastKnock || 0) + .24) {
+  if (other && speed < -1.3 && sim.time > (v.lastKnock || 0) + .24) {
     other.impact = max(other.impact, min(.47, -.052 * speed));
     v.lastKnock = sim.time;
     emitEvent('tap', point, min(1.2, -speed * .135));
   }
+}
+// Branches and scorched wood lose most of their impact energy in the
+// damp ground. Resolve the incoming point velocity once, then compute
+// friction using the remaining slip and its own rotational effective mass.
+function landWood(b, arm, normal, water, balanced = false) {
+  const speed = -dot(add(b.v, cross(b.omega, arm)), normal);
+  const large = !!b.fracture;
+  if (speed > 0) {
+    const torque = cross(arm, normal);
+    const impulse = speed / (1 + b.invI * dot(torque, torque));
+    b.v = madd(b.v, normal, impulse);
+    b.omega = madd(b.omega, torque, b.invI * impulse);
+    const velocity = add(b.v, cross(b.omega, arm));
+    const slip = madd(velocity, normal, -dot(velocity, normal));
+    const magnitude = length3(slip);
+    if (magnitude > .0001) {
+      const tangent = scale(slip, 1 / magnitude), roll = cross(arm, tangent);
+      const friction = min(.62 * impulse, magnitude / (1 + b.invI * dot(roll, roll)));
+      b.v = madd(b.v, tangent, -friction);
+      b.omega = madd(b.omega, roll, -b.invI * friction);
+    }
+  }
+  // Soil crush and breakable twigs absorb a hard strike. The low speed
+  // response still lets a tip-first limb pivot down under its own weight.
+  const crush = 1 / (1 + max(0, speed - .28) * (water ? .55 : large ? .12 : .36));
+  const damping = crush * (balanced ? .56 : large ? .996 : .978);
+  const turn = length3(b.omega);
+  const limit = large ? 2.2 : b.mode === 'chip' ? 6 : 4.1;
+  b.omega = scale(b.omega, min(damping, limit / max(.001, turn)));
+  b.v = scale(b.v, damping);
+  // Loose litter resists motion across the bank even when only one end
+  // is down. Suppress lateral skidding without stopping the free end.
+  const drag = 1 / (1 + max(0, speed - .26) * (large ? .16 : .21));
+  b.v[0] *= drag;
+  b.v[2] *= drag;
+  return max(0, speed);
+}
+function sleepWood(b) {
+  b.moving = false;
+  b.asleep = true;
+  b.v = V();
+  b.omega = V();
 }
 function crownStep(b, h) {
   const v = b.fracture;
@@ -1402,12 +1476,15 @@ function crownStep(b, h) {
   const rate = length3(b.omega);
   if (rate > .0001) b.basis = compose(rot(scale(b.omega, 1 / rate), rate * h, V()), b.basis);
   let depth = 0, limb = null, tip = null, contactSpeed = 0;
+  let base = -Infinity, end = -Infinity, balanced = false;
   v.hit = null;
   for (const q of v.spine) {
     const arm = vecBy(b.basis, q.rel);
     const spot = add(b.com, arm);
     stemContact(v, spot, arm, q.r);
-    const penetration = supportHeight(spot[0], spot[2], q.r) + q.r - spot[1];
+    const penetration = supportHeight(spot[0], spot[2], q.r, spot, arm, v) + q.r - spot[1];
+    if (q.rel[1] < .09) base = max(base, penetration);
+    if (q.rel[1] > -.09) end = max(end, penetration);
     if (penetration > depth) {
       depth = penetration;
       limb = arm;
@@ -1423,28 +1500,52 @@ function crownStep(b, h) {
       1.06,
       height(tip[0], tip[2] - .17) - height(tip[0], tip[2] + .17),
     ]);
-    const vel = add(b.v, cross(b.omega, limb)), vn = dot(vel, N);
-    contactSpeed = max(0, -vn);
-    if (vn < 0) {
-      const torque = cross(limb, N),
-        impulse = -vn * (water ? 1.015 : 1.124) / (1 + b.invI * dot(torque, torque));
-      b.v = madd(b.v, N, impulse);
-      b.omega = madd(b.omega, torque, impulse * b.invI);
-      const slip = madd(vel, N, -vn);
-      const F = scale(unit(slip), -min(impulse * .49, length3(slip) * .19));
-      b.v = add(b.v, F);
-      b.omega = madd(b.omega, cross(limb, F), b.invI);
-    }
+    balanced = depth - min(base, end) < .024;
+    contactSpeed = landWood(b, limb, N, water, balanced);
     b.rest += h;
-    b.omega = scale(b.omega, water ? .894 : .935);
-    b.v[0] *= .965;
-    b.v[2] *= .965;
-    if (abs(b.v[1]) < .33) b.v[1] *= .81;
   }
   b.M = [b.basis[0], b.basis[1], b.basis[2], sub(b.com, vecBy(b.basis, v.com))];
   if (tip) {
     if (contactSpeed > 1.12 || b.rest > .19) impactCrown(b, tip, max(contactSpeed, 1.5));
-    if (b.rest > .35 && length3(b.v) < .15 && length3(b.omega) < .073 || b.rest > 2.24) restLog(b);
+    // A trunk can spend seconds tipping over with its base on the bank.
+    // Contact time alone is insufficient to put it to sleep.
+    if (b.rest > .24 && length3(b.v) < .15 && length3(b.omega) < .1 && (balanced || b.rest > 1.3)) {
+      restLog(b);
+    }
+  }
+}
+// Find the deepest contact and whether there is support on both sides of
+// the centre. A tip-first landing should continue rotating down, while a
+// limb lying flat should not keep alternating impulses between the ends.
+function branchContact(center, extent, radius, probes) {
+  const x = center[0], y = center[1], z = center[2];
+  if (aboveBanks(abs(x) + abs(extent[0]), y - abs(extent[1]) - radius, z - abs(extent[2]))) return null;
+  let depth = 0, side = 0, water = false, left = -Infinity, right = -Infinity;
+  for (let i = 0; i <= probes; i++) {
+    const s = 2 * i / probes - 1;
+    const floorY = height(x + extent[0] * s, z + extent[2] * s);
+    const delta = max(.014, floorY) + radius - y - extent[1] * s;
+    if (s <= .07) left = max(left, delta);
+    if (s >= -.07) right = max(right, delta);
+    if (delta > depth) {
+      depth = delta;
+      side = s;
+      water = floorY < .014;
+    }
+  }
+  if (depth === 0) return null;
+  return { depth, side, water, balanced: depth - min(left, right) < .012 };
+}
+// A falling tree can drive its lower branches through the bank. Break
+// them at first contact while their pre-impact pose is still available.
+// Each released branch then advances on its own during the same tick.
+function shedGroundedLimbs(body) {
+  const tree = body.fracture.tree;
+  for (const br of tree.limbs) {
+    const limb = sim.bodies[br.body];
+    if (br.broken || limb.parent !== body.id) continue;
+    const center = by(body.M, limb.mid);
+    if (branchContact(center, vecBy(body.M, limb.half), limb.r, limb.probes)) breakLimb(tree, br);
   }
 }
 function freeStep(b, h) {
@@ -1457,48 +1558,23 @@ function freeStep(b, h) {
   const speed = length3(b.omega);
   if (speed > .0001) b.basis = compose(rot(scale(b.omega, 1 / speed), speed * h, V()), b.basis);
   const extent = vecBy(b.basis, b.half);
-  let touch = false;
-  for (let probe = 0; probe < 5; probe++) {
-    const side = probe === 0 ? -1 : probe === 1 ? 1 : probe === 2 ? 0 : probe === 3 ? -.5 : .5;
-    const x = b.com[0] + extent[0] * side,
-      py = b.com[1] + extent[1] * side,
-      z = b.com[2] + extent[2] * side;
-    if (aboveBanks(x, py - b.r, z)) continue;
-    const y = height(x, z), delta = max(.014, y) - py + b.r;
-    if (delta <= 0) continue;
-    const arm = scale(extent, side), p = [x, py, z];
-    touch = true;
-    const N = y > .02
-      ? unit([
-        height(p[0] - .12, p[2]) - height(p[0] + .12, p[2]),
-        .48,
-        height(p[0], p[2] - .12) - height(p[0], p[2] + .12),
-      ])
-      : UP;
-    b.com[1] += delta;
-    const relative = add(b.v, cross(b.omega, arm)), normalV = dot(relative, N);
-    if (normalV < 0) {
-      strike(p, -normalV, b, y < .01);
-      const torque = cross(arm, N);
-      const impulse = -(normalV < -1. ? 1.21 : 1.01) * normalV / (1 + b.invI * dot(torque, torque));
-      b.v = madd(b.v, N, impulse);
-      b.omega = madd(b.omega, torque, impulse * b.invI);
-      const sliding = madd(relative, N, -normalV);
-      const F = scale(unit(sliding), -min(.54 * impulse, .21 * length3(sliding)));
-      b.v = add(b.v, F);
-      b.omega = madd(b.omega, cross(arm, F), b.invI);
-    }
-  }
+  const touch = branchContact(b.com, extent, b.r, b.probes);
   if (touch) {
-    b.omega = scale(b.omega, .838);
-    b.v = scale(b.v, .91);
+    const { depth, side, water, balanced } = touch;
+    const arm = scale(extent, side), point = add(b.com, arm), [px, , pz] = point;
+    const normal = water ? UP : unit([
+      height(px - .12, pz) - height(px + .12, pz),
+      .48,
+      height(px, pz - .12) - height(px, pz + .12),
+    ]);
+    b.com[1] += depth;
+    const incoming = landWood(b, arm, normal, water, balanced);
+    if (incoming > 0) strike(point, incoming, b, water);
     b.rest += h;
-    if (b.rest > .38 && length3(b.v) < .19 && length3(b.omega) < .38 || b.rest > 1.72) {
-      b.asleep = true;
-      b.moving = false;
+    if (b.rest > .1 && length3(b.v) < .25 && length3(b.omega) < .8 && (balanced || b.rest > 2.2)) {
+      sleepWood(b);
     }
   }
-  if (b.com[1] < -2) b.moving = false;
   b.M = [b.basis[0], b.basis[1], b.basis[2], sub(b.com, vecBy(b.basis, b.mid))];
 }
 function advanceBodies(dt) {
@@ -1515,6 +1591,7 @@ function advanceBodies(dt) {
           if (b.fracture) crownStep(b, dt / 3);
           else freeStep(b, dt / 3);
         }
+        if (b.fracture) shedGroundedLimbs(b);
       }
     } else b.M = sim.bodies[b.parent].M;
     if (b.M === b.prev) continue;
@@ -3968,7 +4045,7 @@ function shadowRender(t) {
 // Lighting is painted in display-referred colour. Bands are applied to each
 // material before the atmospheric layers, so haze can soften distant contours.
 const skyGL = `
-vec3 sky(vec3 dir){
+vec3 sky(vec3 dir,out float energy){
   vec3 d=normalize(dir);
   vec2 s=d.xy/max(.31,-d.z);
   float y=s.y;
@@ -3983,12 +4060,15 @@ vec3 sky(vec3 dir){
   float clouds=smoothstep(.612,.752,c)*smoothstep(.13,.27,y);
   col+=vec3(.134,.067,.048)*band(clouds,3.);
   col+=vec3(.29,.31,.135)*exp(-r*17.);
-  col=mix(col,vec3(1.,.914,.637),step(r,.042)*(1.-band(clouds*.53,3.)));
+  float disk=step(r,.042)*(1.-band(clouds*.53,3.));
+  col=mix(col,vec3(1.,.914,.637),disk);
+  energy=.46*disk*(1.-.93*rain);
   for(int i=0;i<3;i++){
     float f=float(i),x=s.x+f*4.7;
     float ridge=.139+.067*sin(x*11.+.8)+.038*sin(x*21.+.4)+.018*sin(x*44.);
     ridge+=.057*(fb(vec3(x*40.,f,1.))-.34)+.046*(1.-f);
     if(y<ridge){
+      energy=0.;
       col=mix(vec3(.63,.336,.373),vec3(.27,.251,.37),f*.45);
       col+=vec3(.125,.048,.028)*(1.-smoothstep(.0,.16,ridge-y));
     }
@@ -4167,7 +4247,8 @@ void main(){
   c=haze(c,pos,depth);
   if(pos.z>8.9)c=mix(c,vec3(.024,.03,.077)+.38*c,smoothstep(8.9,14.5,pos.z));
   c=mix(c,c*vec3(.75,.83,.96),rain*.55);
-  outColor=vec4(c,1.);
+  // Alpha stores local incandescence for the optional display pass.
+  outColor=vec4(c,.37*smoothstep(.45,1.44,heat));
   int id=int(card.z+.5);
   pickColor=vec4(float(id&255)/255.,float((id>>8)&255)/255.,float(type)/255.,1.);
 }`;
@@ -4214,7 +4295,7 @@ vec3 inkSmoke(vec3 backdrop,vec3 smoke,float trans,float d){
   float coverage=ordered(alpha,5.,-.79*d);
   return mix(backdrop,tone,coverage);
 }
-vec3 trace(vec3 ro,vec3 rd,float farZ,vec3 backdrop,float d){
+vec3 trace(vec3 ro,vec3 rd,float farZ,vec3 backdrop,float d,inout float energy){
   if(extentMin.x>=extentMax.x)return backdrop;
   vec3 a=(vec3(-15.92,-.51,-11.87)-ro)/rd;
   vec3 b=(vec3(15.92,18.86,13.93)-ro)/rd;
@@ -4287,6 +4368,11 @@ vec3 trace(vec3 ro,vec3 rd,float farZ,vec3 backdrop,float d){
   vec3 bg=inkSmoke(backdrop,smoke,trans,d);
   float opacity=ordered(smoothstep(.029,.21,fire),3.,.84*d);
   float hue=1.56*log(1.+fire*.68);
+  // Keep the unbounded flame integral until after smoke attenuation.
+  // The hottest core can exceed paper white even when two pixels share
+  // the same top colour of the normal eight-step flame palette.
+  float cover=ordered(1.-trans,5.,-.79*d);
+  energy=mix(energy*(1.-cover),smoothstep(.24,1.89,hue),opacity);
   return mix(bg,flame(hue,d),opacity);
 }
 uniform vec4 splashes[14];
@@ -4319,7 +4405,7 @@ vec3 creek(vec3 c,vec4 lookup,float ky,float d){
   water+=vec3(.152,.175,.212)*(glint+highlight)+highlight*(vec3(.41,.34,.28)+.18*c);
   return mix(water,water*vec3(.78,.91,1.14),rain);
 }
-vec3 backgroundAt(sampler2D solid,sampler2D depth,vec2 px,vec3 ro,vec3 rd,out float z){
+vec3 backgroundAt(sampler2D solid,sampler2D depth,vec2 px,vec3 ro,vec3 rd,out float z,out float energy){
   z=depthAt(texelFetch(depth,ivec2(px),0).r);
   vec2 groundPx=px;
   float mid=(.6-ro.z)/rd.z;
@@ -4332,13 +4418,16 @@ vec3 backgroundAt(sampler2D solid,sampler2D depth,vec2 px,vec3 ro,vec3 rd,out fl
     float candidate=depthAt(texelFetch(depth,ivec2(groundPx),0).r);
     if(candidate>mid)z=candidate;else groundPx=px;
   }
-  return z>109.?sky(rd):texelFetch(solid,ivec2(groundPx),0).rgb;
+  if(z>109.)return sky(rd,energy);
+  vec4 back=texelFetch(solid,ivec2(groundPx),0);
+  energy=back.a;
+  return back.rgb;
 }
 void main(){
   vec2 px=gl_FragCoord.xy;
   vec3 rd=ray(px);
-  float z;
-  vec3 c=backgroundAt(solids,zbuf,px,eye,rd,z);
+  float z,energy;
+  vec3 c=backgroundAt(solids,zbuf,px,eye,rd,z,energy);
   float d=bayer4(px);
   if(rd.y<-.0001&&-eye.y/rd.y<z){
     z=-eye.y/rd.y;
@@ -4346,13 +4435,15 @@ void main(){
     vec3 flip=vec3(1.,-1.,1.);
     vec3 mr=ray(look.xy)*flip,mo=eye*flip;
     float mz;
-    vec3 mc=backgroundAt(reflection,mirrorZ,look.xy,mo,mr,mz);
-    vec3 reflected=trace(mo,mr,mz,mc,bayer4(look.xy));
+    vec3 mc=backgroundAt(reflection,mirrorZ,look.xy,mo,mr,mz,energy);
+    vec3 reflected=trace(mo,mr,mz,mc,bayer4(look.xy),energy);
     vec4 motes=texelFetch(mirrorMotes,ivec2(look.xy),0);
     reflected=floor(clamp(reflected,0.,1.)*255.+.5)/255.;
     c=creek(min(vec3(1.),motes.rgb+reflected*(1.-motes.a)),look,rd.y,d);
+    energy*=.36*smoothstep(.45,.94,c.r)*(1.-motes.a);
   }
-  color=vec4(trace(eye,rd,z,c,d),1.);
+  vec3 visible=trace(eye,rd,z,c,d,energy);
+  color=vec4(visible,energy);
 }`;
 
 
@@ -4421,7 +4512,10 @@ const drawMotes = program(moteVS, moteFS);
 function particles(camera, depth) {
   if (!moteCount) return;
   gl.enable(gl.BLEND);
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  // Reflected motes use coverage. Direct particles occlude the underlying
+  // emissive field without treating falling ash or rain as a light source.
+  if (camera.mirror < 0) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  else gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
   drawMotes({ ...camera, ...grids, zbuf: depth });
   gl.bindVertexArray(moteMesh.obj);
   gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, moteCount);
@@ -4459,11 +4553,12 @@ const grade = program(
   fullVS,
   nGL + `
 uniform sampler2D src,b2,b4,b8,b16,b32;
-uniform float t,rain;
+uniform float t,rain,encodeHighlights;
 in vec2 uv;
 out vec4 color;
 void main(){
-  vec3 c=texelFetch(src,ivec2(gl_FragCoord.xy),0).rgb;
+  vec4 art=texelFetch(src,ivec2(gl_FragCoord.xy),0);
+  vec3 c=art.rgb;
   float d=bayer4(gl_FragCoord.xy);
   vec3 bloom=texture(b2,uv).rgb*.159+texture(b4,uv).rgb*.157
       +texture(b8,uv).rgb*.21+texture(b16,uv).rgb*.36+texture(b32,uv).rgb*.37;
@@ -4479,6 +4574,14 @@ void main(){
   vec2 v=uv*2.-1.;
   c*=1.-smoothstep(.55,2.,dot(v,v))*.23;
   c=floor(28.*c+.5+d*.39)/28.;
+  if(encodeHighlights>.5){
+    // The red channel has 29 palette values. A single byte can carry
+    // all 29 indices and eight separate levels of additional luminance.
+    float sparks=.21*smoothstep(.94,1.,art.r)*smoothstep(.52,.86,art.g);
+    float energy=max(art.a,sparks)*smoothstep(.46,.94,art.r);
+    float level=floor(7.*energy+.5+.49*d);
+    c.r=(floor(clamp(c.r,0.,1.)*28.+.5)*8.+level)/255.;
+  }
   color=vec4(c,1.);
 }`,
 );
@@ -4492,7 +4595,32 @@ function finish(t) {
   }
   bind(null);
   const [b2, b4, b8, b16, b32] = pyramid.map((a) => a.color);
-  grade({ src: imageBuffer.color, b2, b4, b8, b16, b32, t, field, eddies, rain: sim.env.rain });
+  const inputs = {
+    src: imageBuffer.color,
+    b2,
+    b4,
+    b8,
+    b16,
+    b32,
+    t,
+    field,
+    eddies,
+    rain: sim.env.rain,
+    encodeHighlights: 0,
+  };
+  if (highlights.active) {
+    inputs.encodeHighlights = 1;
+    // The Bayer pattern is part of the art. Driver dithering must not
+    // alter a byte while we use its low bits for the highlight level.
+    gl.disable(gl.DITHER);
+    grade(inputs);
+    quad();
+    gl.enable(gl.DITHER);
+    highlights.present(sim === dualWorld);
+    inputs.encodeHighlights = 0;
+  }
+  // Keep a standard frame for saving PNGs, Compare and immediate fallback.
+  grade(inputs);
   quad();
 }
 
@@ -5108,6 +5236,11 @@ const presets = {
   storm: { wind: 2.8, bearing: 116, gust: .64, moisture: .76, rain: .81, spot: .29 },
 };
 const draft = { ...baseForest }, weather = { ...baseClimate };
+// Opening a shared seed changes only the starting stand. Weather and the
+// normal restart, edit and random controls work exactly as on the main URL.
+const initialName = new URLSearchParams(location.search).get('seed')?.replace(/[\r\n]/g, '').trim();
+if (initialName) draft.seed = initialName.slice(0, el('seed').maxLength);
+el('seed').value = draft.seed;
 const settings = {};
 let startAt = 'left', draftStart = startAt, profile = 'breeze', overview = 'fuel', tool = 'ignite';
 let sceneReady = false, barDirty = true, cameraDirty = true, showRef = null, refPinned = false;
@@ -5704,7 +5837,7 @@ function fitScene(area, d, w, h) {
           (stack && part ? Math.round(height + head + gap + extra) : 0)) / d - area.top;
     canvas.style.left = '0px';
     canvas.style.top = '0px';
-    canvas.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + shownScale / d + ')';
+    highlights.place(canvas, 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + shownScale / d + ')');
     if (one) {
       const footer = el(part ? 'bStrip' : 'aStrip');
       footer.hidden = !showStrip;
@@ -5720,6 +5853,224 @@ function fitScene(area, d, w, h) {
   place(cvs, 1, 'rightInfo');
   if (one) place(leftScreen, 0, 'leftInfo');
 }
+
+
+// ── DISPLAY ──
+// WebGL paints the world. On a capable screen a WebGPU canvas presents the
+// palette in extended sRGB. There is no GPU-to-CPU pixel readback at runtime.
+const highlights = (() => {
+  const display = matchMedia('(dynamic-range: high)');
+  const mode = el('displayMode'), switcher = el('rangeToggle');
+  const detail = el('rangeDetail'), label = el('rangeLabel');
+  const storageKey = 'cinder-creek.display';
+  const format = 'rgba16float';
+  const size = { width: W, height: H };
+  const shader = `
+    @group(0) @binding(0) var source: texture_2d<f32>;
+    @vertex fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+      let p = array(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));
+      return vec4f(p[i],0.,1.);
+    }
+    @fragment fn palette(@builtin(position) p: vec4f) -> @location(0) vec4f {
+      let sample = textureLoad(source, vec2i(p.xy), 0).rgb;
+      let packed = u32(round(sample.r * 255.));
+      let red = round(f32(packed >> 3u) * 255. / 28.) / 255.;
+      let rgb = vec3f(red, sample.gb);
+      let level = f32(packed & 7u) / 7.;
+      if (level == 0.) { return vec4f(rgb, 1.); }
+      // Apply the extra light after decoding sRGB. At maximum intensity
+      // the gain is 3.2 times the original linear light, preserving hue.
+      let linear = select(pow((rgb + .055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(.04045));
+      let light = linear * (1. + 2.2 * pow(level, 1.45));
+      let encoded = select(1.055 * pow(light, vec3f(1. / 2.4)) - .055, light * 12.92, light <= vec3f(.0031308));
+      return vec4f(encoded, 1.);
+    }`;
+  let live = null, generation = 0, available = false;
+  function report(reason) {
+    const enabled = !!live;
+    label.textContent = enabled ? 'HDR' : 'SDR';
+    detail.textContent = reason;
+    switcher.hidden = !(display.matches && (available || mode.value === 'sdr' && navigator.gpu));
+    switcher.textContent = enabled ? 'HDR' : 'SDR';
+    switcher.dataset.on = String(enabled);
+    switcher.setAttribute('aria-pressed', String(enabled));
+    switcher.title = enabled ? 'HDR highlights · Switch to SDR' : 'Using SDR · Enable automatic HDR';
+  }
+  function close(session) {
+    if (!session) return;
+    for (const layer of session.layers) {
+      layer.canvas.remove();
+      layer.context.unconfigure();
+    }
+    session.device.destroy();
+  }
+  // Reading a transform back from CSS loses precision at fractional DPR.
+  // Assign the exact same unrounded transform to both pixel grids.
+  const transforms = new Map();
+  function place(base, transform) {
+    transforms.set(base, transform);
+    base.style.transform = transform;
+  }
+  function layout() {
+    if (!live) return;
+    for (const { canvas, base, ready } of live.layers) {
+      canvas.style.transform = transforms.get(base) || 'none';
+      canvas.hidden = !ready || base.hidden;
+    }
+  }
+  function unavailable() {
+    const session = live;
+    live = null;
+    available = false;
+    close(session);
+    report('HDR output unavailable in this browser.');
+    wakeFrame(true);
+  }
+  function layerFor(device, base) {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'highlight-layer';
+    canvas.setAttribute('aria-hidden', 'true');
+    canvas.width = W;
+    canvas.height = H;
+    canvas.hidden = true;
+    const context = canvas.getContext('webgpu');
+    if (!context?.getConfiguration) throw Error('Cannot confirm HDR support');
+    context.configure({
+      device,
+      format,
+      colorSpace: 'srgb',
+      alphaMode: 'opaque',
+      toneMapping: { mode: 'extended' },
+    });
+    const config = context.getConfiguration();
+    if (config?.format !== format || config.toneMapping?.mode !== 'extended') {
+      context.unconfigure();
+      throw Error('Extended output unavailable');
+    }
+    return { canvas, context, base, ready: false };
+  }
+  async function refresh() {
+    const turn = ++generation;
+    const old = live;
+    live = null;
+    close(old);
+    if (old) wakeFrame(true);
+    if (!display.matches) available = false;
+    if (mode.value === 'sdr') return report('HDR switched off.');
+    if (!display.matches) return report('No HDR display reported.');
+    if (!navigator.gpu) return report('WebGPU unavailable in this browser.');
+    report('Checking HDR output…');
+    let session;
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (turn !== generation) return;
+      if (!adapter) throw Error('No GPU adapter');
+      const device = await adapter.requestDevice();
+      session = { device, layers: [] };
+      if (turn !== generation) return;
+      device.pushErrorScope('validation');
+      for (const base of [cvs, leftScreen]) session.layers.push(layerFor(device, base));
+      const module = device.createShaderModule({ code: shader });
+      session.pipeline = await device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: { module, entryPoint: 'cover' },
+        fragment: { module, entryPoint: 'palette', targets: [{ format }] },
+      });
+      if (turn !== generation) return;
+      session.texture = device.createTexture({
+        size,
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      session.group = device.createBindGroup({
+        layout: session.pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: session.texture.createView() }],
+      });
+      if (await device.popErrorScope()) throw Error('HDR configuration failed');
+      if (turn !== generation) return;
+      const lost = () => {
+        if (live === session) unavailable();
+      };
+      device.lost.then(lost);
+      device.addEventListener('uncapturederror', lost);
+      for (const layer of session.layers) layer.base.after(layer.canvas);
+      live = session;
+      available = true;
+      layout();
+      report('Extended highlights enabled.');
+      wakeFrame(true);
+    } catch {
+      if (turn === generation) unavailable();
+    } finally {
+      if (session !== live) close(session);
+    }
+  }
+  function present(other) {
+    const session = live;
+    try {
+      const { device, texture, group, pipeline } = session;
+      const layer = session.layers[other ? 1 : 0];
+      device.queue.copyExternalImageToTexture({ source: cvs }, { texture, colorSpace: 'srgb' }, size);
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: layer.context.getCurrentTexture().createView(),
+          clearValue: [0, 0, 0, 1],
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.draw(3);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+      if (!layer.ready) {
+        layer.ready = true;
+        layout();
+      }
+    } catch {
+      unavailable();
+    }
+  }
+  function start() {
+    try {
+      if (localStorage.getItem(storageKey) === 'sdr') mode.value = 'sdr';
+    } catch {}
+    mode.onchange = () => {
+      try {
+        localStorage.setItem(storageKey, mode.value);
+      } catch {}
+      refresh();
+    };
+    switcher.onclick = () => {
+      mode.value = live ? 'sdr' : 'auto';
+      mode.onchange();
+    };
+    if (display.addEventListener) display.addEventListener('change', refresh);
+    else display.addListener?.(refresh);
+    refresh();
+  }
+  function status() {
+    return {
+      mode: mode.value,
+      highRange: display.matches,
+      output: live ? 'HDR' : 'SDR',
+      reason: detail.textContent,
+    };
+  }
+  return {
+    start,
+    place,
+    layout,
+    present,
+    status,
+    get active() {
+      return !!live;
+    },
+  };
+})();
 
 
 // ── PLAY ──
@@ -5751,6 +6102,7 @@ function layoutPlayer() {
   const area = frameBox.getBoundingClientRect();
   const w = Math.round(area.width * d), h = Math.round(area.height * d);
   fitScene(area, d, w, h);
+  highlights.layout();
   el('pixels').disabled = limit < 2 && !chosenScale;
   el('pixels').dataset.on = String(chosenScale > 0);
   el('scaleLabel').textContent = limit ? shownScale + '×' : 'Fit';
@@ -6232,10 +6584,12 @@ window.lab = {
   }),
   reference: () => dualWorld ? { ...dualWorld.stats, t: dualWorld.time, env: { ...dualWorld.env } } : null,
   compare: pairSettings,
+  display: highlights.status,
   pick: pickAt,
   save: saveFrame,
   canvas: cvs,
 };
+highlights.start();
 wakeFrame();
 
   } catch (e) {
