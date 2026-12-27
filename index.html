@@ -1131,6 +1131,7 @@ function bone(mode, parent, a, b, r) {
     rest: 0,
     impacted: false,
     fracture: null,
+    flex: null,
     travel: 0,
   });
   return id;
@@ -1156,6 +1157,7 @@ function breakLimb(tree, br, impulse = 0) {
   const spin = unit(add(cross(k, [0, -1, 0]), [random(-.13, .13), random(-.3, .3), random(-.13, .13)]));
   const vel = add(scale(k, random(.21, .67) + .15 * impulse), [sim.windX * .075, -.13, sim.windZ * .075]);
   release(b, vel, scale(spin, random(1.15, 2.68) + .22 * impulse));
+  startFlex(b, br, k);
   tree.loose = true;
   br.broken = true;
   sim.stats.branches++;
@@ -1218,6 +1220,7 @@ function breakTrunk(tree, h, dir, weak) {
     const b = sim.bodies[br.body];
     b.parent = br.a[1] > cut[1] ? body.id : 0;
     b.island = b.parent;
+    if (b.parent) startFlex(b, br);
   }
   for (const twig of tree.sprigs) {
     const b = sim.bodies[twig.body];
@@ -1570,6 +1573,7 @@ function freeStep(b, h) {
     b.com[1] += depth;
     const incoming = landWood(b, arm, normal, water, balanced);
     if (incoming > 0) strike(point, incoming, b, water);
+    if (b.flex) kickFlex(b, extent, normal, side, incoming, water);
     b.rest += h;
     if (b.rest > .1 && length3(b.v) < .25 && length3(b.omega) < .8 && (balanced || b.rest > 2.2)) {
       sleepWood(b);
@@ -1583,20 +1587,37 @@ function advanceBodies(dt) {
   for (let i = 1; i < sim.bodies.length; i++) {
     const b = sim.bodies[i];
     b.prev = b.M;
+    const bending = !!b.flex;
     if (b.free) {
-      if (b.moving) {
+      if (b.moving || bending) {
         sim.bodyWake = 2;
         b.age += dt;
-        for (let sub = 0; sub < 3 && b.moving; sub++) {
-          if (b.fracture) crownStep(b, dt / 3);
-          else freeStep(b, dt / 3);
+        for (let sub = 0; sub < 3; sub++) {
+          if (b.moving) {
+            if (b.fracture) crownStep(b, dt / 3);
+            else freeStep(b, dt / 3);
+          }
+          if (bending) stepFlex(b, dt / 3);
         }
+        if (bending) poseFlex(b);
         if (b.fracture) shedGroundedLimbs(b);
       }
-    } else b.M = sim.bodies[b.parent].M;
-    if (b.M === b.prev) continue;
+    } else {
+      const parent = sim.bodies[b.parent];
+      b.M = parent.M;
+      if (bending) {
+        sim.bodyWake = 2;
+        carriedFlex(b, dt, parent.asleep);
+        poseFlex(b, parent.asleep);
+      }
+    }
+    if (b.M === b.prev && !bending) continue;
     for (const id of b.fuel) {
       const n = sim.nodes[id];
+      // Flames, smoke and sparks follow the deformed wood. The 55 cm
+      // heat cells track bulk fuel on the rigid support, as at rest.
+      n.emitter = b.flex ? flexPoint(b, n.home) : null;
+      if (b.M === b.prev) continue;
       n.oldPos = n.p;
       n.p = by(b.M, n.home);
       if (sim.tick > 1) {
@@ -1606,6 +1627,131 @@ function advanceBodies(dt) {
       setStencil(n);
     }
   }
+}
+
+
+// ── FLEX ──
+// The root of each moving limb follows its rigid support. Two bending
+// modes carry strain along the wood, with a lighter response at the tips.
+// All parameters come from the actual branch and consume no random draws.
+function startFlex(b, br, axis = null) {
+  const wood = sim.nodes[br.wood], L = br.length;
+  const slender = sm(9, 34, L / (br.r + .009));
+  const give = (.58 + .42 * slender) * (1 - .22 * wood.damage);
+  const frequency = clamp(
+    19.6 * sqrt(br.strength / (br.weight * max(.61, L))) * (1.17 - .17 * slender),
+    12,
+    26,
+  );
+  const limit = min(.32, L * .16) * give;
+  const projection = scale(b.half, 2 / (L * L));
+  // The severed end starts turning before the tips. Their inertia makes
+  // them trail that motion, with a little torsion from asymmetric growth.
+  const recoil = axis ? madd(scale(cross(b.omega, axis), -1), cross(axis, UP), .66 * sin(wood.phase)) : V();
+  const impulse = scale(unit(recoil), limit * frequency * clamp(.44 + .23 * length3(recoil), .55, 1.12));
+  b.flex = {
+    projection,
+    origin: -dot(projection, b.a),
+    L,
+    frequency,
+    limit,
+    ratio: 1.68 + .24 * br.weight,
+    twist: .29 * sin(wood.phase + .23),
+    damping: .118 + .056 * wood.damage,
+    main: b.flex?.main || V(),
+    v: add(b.flex?.v || V(), impulse),
+    tip: b.flex?.tip || V(),
+    w: madd(b.flex?.w || V(), impulse, -.42),
+    carriedVelocity: V(),
+    bend: b.flex?.bend || V(),
+    tail: b.flex?.tail || V(),
+  };
+}
+// Transfer only a fraction of the local strike into flex. A distal hit
+// kicks the tip first, a proximal one puts strain into the thicker shaft.
+function kickFlex(b, extent, normal, side, incoming, water) {
+  const f = b.flex;
+  if (!f || incoming < .8) return;
+  const axis = scale(extent, 2 / f.L);
+  const direction = madd(normal, cross(axis, normal), f.twist);
+  const energy = sm(.8, 7.8, incoming) * (water ? .43 : 1) / (1 + 2 * b.rest);
+  const kick = scale(direction, f.limit * f.frequency * 1.27 * energy);
+  f.v = madd(f.v, kick, .94 - .19 * side);
+  f.w = madd(f.w, kick, .25 + .61 * side);
+}
+// The solid portion of a falling tree carries its branches. A sudden
+// change of the carrier's motion bends their tips against that change.
+function carriedFlex(b, dt, quiet) {
+  const f = b.flex;
+  const velocity = scale(sub(by(b.M, b.b), by(b.prev, b.b)), 1 / dt);
+  const reversal = sub(f.carriedVelocity, velocity);
+  const gain = min(.54, f.limit * f.frequency / max(.001, length3(reversal)));
+  f.v = madd(f.v, reversal, gain);
+  f.w = madd(f.w, reversal, -.37 * gain);
+  f.carriedVelocity = velocity;
+  for (let i = 0; i < 3; i++) stepFlex(b, dt / 3, velocity, quiet);
+}
+function stepFlex(b, h, velocity = b.v, quiet = b.rest) {
+  const f = b.flex;
+  const axis = scale(vecBy(b.M, b.half), 2 / f.L);
+  const wind = sub([sim.windX, 0, sim.windZ], velocity);
+  const drag = quiet ? 0 : min(1.26, .083 * length3(wind));
+  const rate = f.frequency, fast = rate * f.ratio;
+  const damping = f.damping + (quiet ? .128 : 0);
+  // Semi-implicit integration at 90 Hz. Project out axial motion so the
+  // shaft bends in space instead of stretching as the branch tumbles.
+  const a = madd(scale(wind, drag), f.main, -rate * rate);
+  const tipA = madd(scale(a, -.29), f.tip, -fast * fast);
+  function normal(p) {
+    return madd(p, axis, -dot(p, axis));
+  }
+  f.v = normal(madd(scale(f.v, 1 - 2 * damping * rate * h), a, h));
+  f.w = normal(madd(scale(f.w, 1 - 2 * damping * fast * h), tipA, h));
+  f.main = normal(madd(f.main, f.v, h));
+  f.tip = normal(madd(f.tip, f.w, h));
+}
+// Use the same basis for the surface and its emission points. The cut end has
+// zero displacement and slope. The finer outer wood has a second mode.
+function flexWeight(u) {
+  return u * u * (1.5 - .5 * u);
+}
+function flexPoint(b, p) {
+  const q = by(b.M, p), f = b.flex;
+  if (!f) return q;
+  const u = clamp(dot(f.projection, p) + f.origin, 0, 1.15);
+  return madd(q, madd(f.bend, f.tail, u), flexWeight(u));
+}
+function poseFlex(b, quiet = b.asleep) {
+  const f = b.flex;
+  if (quiet && length3(f.main) + length3(f.tip) + (length3(f.v) + length3(f.w)) / f.frequency < .002) {
+    b.flex = null;
+    return;
+  }
+  const bound = length3(f.main) + length3(f.tip);
+  const k = min(1, f.limit / max(.00001, bound));
+  const extent = vecBy(b.M, b.half);
+  f.bend = scale(f.main, k);
+  const distal = scale(f.tip, k), tip = add(f.bend, distal);
+  // A second-order axial correction keeps arc length approximately fixed.
+  f.tail = madd(distal, extent, -1.21 * dot(tip, tip) / (f.L * f.L));
+  const [x, y, z] = b.free ? b.com : by(b.M, b.mid);
+  if (
+    aboveBanks(
+      abs(x) + abs(extent[0]) + f.limit,
+      y - abs(extent[1]) - b.r - f.limit,
+      z - abs(extent[2]) - f.limit,
+    )
+  ) return;
+  // Limit the displacement of the beam against the actual bank and creek.
+  // Its rigid supports, collision impulses and sleep state stay untouched.
+  let lift = 0;
+  for (let i = 1; i <= b.probes; i++) {
+    const u = i / b.probes, s = 2 * u - 1, w = flexWeight(u);
+    const dx = f.bend[0] + u * f.tail[0], dy = f.bend[1] + u * f.tail[1], dz = f.bend[2] + u * f.tail[2];
+    const floorY = max(.014, height(x + s * extent[0] + w * dx, z + s * extent[2] + w * dz));
+    lift = max(lift, (floorY + b.r - y - s * extent[1]) / w - dy);
+  }
+  f.bend[1] += lift;
 }
 
 
@@ -2834,7 +2980,7 @@ function sameStand(w, opts) {
 function forkStand(w) {
   const cells = w.cells.map((c) => ({ ...c }));
   const nodes = w.nodes.map((n) => n ? { ...n, stencil: n.stencil?.slice() } : null);
-  const bodies = w.bodies.map((b) => ({ ...b }));
+  const bodies = w.bodies.map((b) => ({ ...b, flex: b.flex ? { ...b.flex } : null }));
   const trees = w.trees.map((t) => ({
     ...t,
     limbs: t.limbs.map((b) => ({ ...b })),
@@ -2902,6 +3048,7 @@ function rewind(w, conditions) {
   for (let i = 1; i < nodes.length; i++) {
     const n = nodes[i];
     n.p = n.home;
+    n.emitter = null;
     n.scorchX = n.scorchZ = 0;
     if (n.displaced) setStencil(n);
     n.remaining = 1;
@@ -2939,6 +3086,7 @@ function rewind(w, conditions) {
         false;
     b.age = b.rest = b.island = 0;
     b.fracture = null;
+    b.flex = null;
     b.M = M;
     b.prev = M;
     b.parent = b.baseParent;
@@ -3574,7 +3722,7 @@ function recordHeat(n) {
     n.history = new Float32Array(HISTORY * FRAME_SIZE);
     sim.trails.push(n);
   }
-  const p = n.p, h = n.history, k = (sim.tick % HISTORY) * FRAME_SIZE;
+  const p = n.emitter || n.p, h = n.history, k = (sim.tick % HISTORY) * FRAME_SIZE;
   h[k] = p[0];
   h[k + 1] = p[1];
   h[k + 2] = p[2];
@@ -3586,7 +3734,7 @@ function recordHeat(n) {
 function igniteFlare(n) {
   const rng = sim.fx;
   for (let i = 0; i < 8; i++) {
-    const p = add(n.p, radial(rng(0, tau), rng(.043, .18), rng(.05, .48)));
+    const p = add(n.emitter || n.p, radial(rng(0, tau), rng(.043, .18), rng(.05, .48)));
     sim.sparks.push({
       p,
       last: p.slice(),
@@ -3616,7 +3764,7 @@ function advanceEffects(dt) {
     if (heat <= .019) continue;
     if (rng() < dt * heat * (1.28 + .22 * n.height)) {
       const rad = .57 * n.r + .28;
-      const p = add(n.p, radial(rng(0, tau), n.r * .23, n.height * sqrt(n.flame) * .49));
+      const p = add(n.emitter || n.p, radial(rng(0, tau), n.r * .23, n.height * sqrt(n.flame) * .49));
       const strength = heat * n.r * (n.kind === 'litter' ? .34 : .63) * (.83 + n.wet);
       sim.puffs.push({
         p,
@@ -3632,7 +3780,7 @@ function advanceEffects(dt) {
     if (rng() < dt * heat * (sim.stats.energy > 300 ? .65 : 1.22)) {
       const leaf = (n.kind === 'needles' || n.kind === 'leaf') && rng() < .38;
       const p = add(
-        n.p,
+        n.emitter || n.p,
         radial(rng(0, tau), rng(.1, .71) * n.r, leaf ? .15 : rng(.15, .62) * n.height * n.flame),
       );
       const v = radial(rng(0, tau), rng(.13, .91), leaf ? rng(-.5, 1.14) : rng(1.51, 4.28));
@@ -3858,7 +4006,7 @@ function smokeAndLight() {
   const t = sim.time;
 
   for (const n of sim.active) {
-    const [x, y, z] = n.p;
+    const [x, y, z] = n.emitter || n.p;
     const flicker = .91 + .12 * sin(5.6 * t + n.phase * 3.) + .11 * sin(9.4 * t + n.phase) +
       .072 * sin(15.7 * t + n.phase * .76);
     const high = n.height * flicker * sqrt(n.flame);
@@ -4110,11 +4258,32 @@ void main(){
   int j=int(material.y+.5);
   mat3 M=mat3(1.);
   vec4 origin=vec4(0.);
+  vec3 bend=vec3(0.);
   if(j!=0){
-    M=mat3(texelFetch(transforms,ivec2(0,j),0).xyz,texelFetch(transforms,ivec2(1,j),0).xyz,texelFetch(transforms,ivec2(2,j),0).xyz);
+    vec4 x=texelFetch(transforms,ivec2(0,j),0);
+    vec4 y=texelFetch(transforms,ivec2(1,j),0);
+    vec4 z=texelFetch(transforms,ivec2(2,j),0);
+    M=mat3(x.xyz,y.xyz,z.xyz);
+    bend=vec3(x.w,y.w,z.w);
     origin=texelFetch(transforms,ivec2(3,j),0);
   }
   vec3 p=M*P+origin.xyz;
+  normal=M*N;
+  if(origin.w>1.5){
+    // Match the two bending modes in flexPoint. Apply the inverse
+    // transpose of the deformation gradient to the surface normal.
+    vec4 axis=texelFetch(transforms,ivec2(4,j),0);
+    vec3 tail=texelFetch(transforms,ivec2(5,j),0).xyz;
+    float s=dot(axis.xyz,P)+axis.w, u=clamp(s,0.,1.15);
+    float w=u*u*(1.5-.5*u);
+    vec3 displacement=bend+u*tail;
+    p+=w*displacement;
+    if(s>0.&&s<1.15){
+      vec3 gradient=M*axis.xyz;
+      vec3 tangent=(3.*u-1.5*u*u)*displacement+w*tail;
+      normal=normalize(normal-gradient*dot(tangent,normal)/max(.5,1.+dot(tangent,gradient)));
+    }
+  }
   int fuel=int(st.z+.5);
   thermal=texelFetch(condition,ivec2(fuel&127,fuel>>7),0);
   if(type==8){
@@ -4127,7 +4296,7 @@ void main(){
   if(type==1&&material.w<.039){
     float alive=1.-smoothstep(.49,.91,thermal.x);
     float radius=max(alive*.022,.004);
-    p+=M*N*max(.0,radius-material.w);
+    p+=normal*max(.0,radius-material.w);
   }
   if((type>=2&&type<=4)||type==9){
     if(thermal.x>.984){gl_Position=vec4(-2.,-2.,0.,1.);return;}
@@ -4137,7 +4306,7 @@ void main(){
     p.xz+=f*f*(type==9?2.:1.)*motion*(breeze*.53+vec2(.15,0.));
     p.y+=f*(.009+.004*length(breeze))*sin(p.z*3.+p.x*4.-4.*t);
   }
-  pos=p;localPos=P;normal=M*N;mat=material;card=st;
+  pos=p;localPos=P;mat=material;card=st;
   gl_Position=project(p);
 }
 `;
@@ -4810,10 +4979,11 @@ function drawTrunks() {
 
 // ── RENDER ──
 // The two state textures are the complete bridge from the solver to the mesh.
-// A body occupies four texels. One fuel texel stores depletion, glow, heat and water.
-const matrices = new Float32Array(MAX_BODIES * 16);
+// The first four texels hold a rigid transform. Active limbs reuse its
+// spare column components and two extra texels for their curved pose.
+const matrices = new Float32Array(MAX_BODIES * 24);
 const amounts = new Float32Array(MAX_NODES * 4);
-const transforms = texture(4, MAX_BODIES, { fmt: gl.RGBA32F, type: gl.FLOAT });
+const transforms = texture(6, MAX_BODIES, { fmt: gl.RGBA32F, type: gl.FLOAT });
 const condition = texture(128, 128, { fmt: gl.RGBA32F, type: gl.FLOAT });
 const drawGeometry = program(geomVS, geomFS), drawAir = program(fullVS, volumeFS);
 const drawShadow = program(
@@ -4878,16 +5048,26 @@ function uploadState() {
   let updated = false;
   for (let i = 0; i < sim.bodies.length; i++) {
     const b = sim.bodies[i], transform = b.M;
-    if (lastPose[i] === transform && matrices[16 * i + 15] === (b.free ? 1 : 0)) continue;
+    const f = b.flex, k0 = 24 * i;
+    const state = f ? 2 : b.free ? 1 : 0;
+    if (!f && lastPose[i] === transform && matrices[k0 + 15] === state) continue;
     lastPose[i] = transform;
     updated = true;
     for (let j = 0; j < 4; j++) {
-      const p = transform[j], k = i * 16 + j * 4;
+      const p = transform[j], k = k0 + j * 4;
       matrices[k] = p[0];
       matrices[k + 1] = p[1];
       matrices[k + 2] = p[2];
     }
-    matrices[16 * i + 15] = b.free ? 1 : 0;
+    matrices[k0 + 15] = state;
+    if (f) {
+      for (let j = 0; j < 3; j++) {
+        matrices[k0 + 3 + 4 * j] = f.bend[j];
+        matrices[k0 + 16 + j] = f.projection[j];
+        matrices[k0 + 20 + j] = f.tail[j];
+      }
+      matrices[k0 + 19] = f.origin;
+    }
   }
   for (let i = 1; i < sim.nodes.length; i++) {
     const n = sim.nodes[i], k = i * 4;
@@ -4901,7 +5081,7 @@ function uploadState() {
     gl.bindTexture(gl.TEXTURE_2D, tex.tex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, data);
   }
-  if (updated) copy(transforms, 4, sim.bodies.length, matrices);
+  if (updated) copy(transforms, 6, sim.bodies.length, matrices);
   copy(condition, 128, ceil(sim.nodes.length / 128), amounts);
   for (let i = 0; i < 14; i++) ringData.set(sim.rings[i] || [0, 0, -5, 1], 4 * i);
 }
