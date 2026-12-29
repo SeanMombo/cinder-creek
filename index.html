@@ -518,8 +518,6 @@ function forestBuild(layout = baseForest, env = baseClimate) {
     nodes: [null],
     bodies: [{ M: I(), free: false, fuel: [], mode: 'static', parent: 0, island: 0 }],
     woodRevision: 0,
-    forkFrames: [],
-    forkCount: 0,
     logs: [],
     time: 0,
     tick: 0,
@@ -543,7 +541,6 @@ function forestBuild(layout = baseForest, env = baseClimate) {
       burning: 0,
       ignited: 0,
       branches: 0,
-      brokenTips: 0,
       fallen: 0,
       spotted: 0,
       landed: 0,
@@ -578,7 +575,6 @@ function forestBuild(layout = baseForest, env = baseClimate) {
   R = rnd(seed ^ 113717);
   fineDetail();
   sim.bodyCount = sim.bodies.length;
-  sim.severed = new Uint8Array(sim.forkCount);
   setWind();
   sim.stats.total = sim.nodes.length - 1;
   sim.stats.treeCount = sim.trees.length;
@@ -1000,9 +996,7 @@ function combustion(dt) {
         const dx = b.p[0] - n.p[0], dz = b.p[2] - n.p[2], dy = b.p[1] - n.p[1];
         // Sever heat bridges once a limb is no longer mechanically connected.
         if ((dx * dx + dz * dz + dy * dy) > 6.72) continue;
-        if ((n.detached || sim.bodies[n.body].island) !== (b.detached || sim.bodies[b.body].island)) {
-          continue;
-        }
+        if (n.body !== b.body && sim.bodies[n.body].island !== sim.bodies[b.body].island) continue;
         b.flux += n.contact[i + 1] * n.flame * n.power;
       }
     }
@@ -1144,9 +1138,6 @@ function bone(mode, parent, a, b, r) {
     rest: 0,
     impacted: false,
     fracture: null,
-    flex: null,
-    forks: null,
-    rig: null,
     travel: 0,
   });
   return id;
@@ -1172,7 +1163,6 @@ function breakLimb(tree, br, impulse = 0) {
   const spin = unit(add(cross(k, [0, -1, 0]), [random(-.13, .13), random(-.3, .3), random(-.13, .13)]));
   const vel = add(scale(k, random(.21, .67) + .15 * impulse), [sim.windX * .075, -.13, sim.windZ * .075]);
   release(b, vel, scale(spin, random(1.15, 2.68) + .22 * impulse));
-  startFlex(b, br, k);
   tree.loose = true;
   br.broken = true;
   sim.stats.branches++;
@@ -1235,7 +1225,6 @@ function breakTrunk(tree, h, dir, weak) {
     const b = sim.bodies[br.body];
     b.parent = br.a[1] > cut[1] ? body.id : 0;
     b.island = b.parent;
-    if (b.parent) startFlex(b, br);
   }
   for (const twig of tree.sprigs) {
     const b = sim.bodies[twig.body];
@@ -1512,25 +1501,13 @@ function crownStep(b, h) {
   deflectStem(b);
   if (tip) {
     const ground = height(tip[0], tip[2]), water = ground < 0;
-    balanced = depth - min(base, end) < .024;
-    let lift = depth;
-    // At an angled, simultaneous side and top strike the contact point
-    // must lift, but translating the entire log can launch its free end.
-    // Resolve part of that correction as rotation about its centre.
-    if (v.hit && !balanced && depth > .025) {
-      const torque = cross(limb, UP), lever = length3(torque);
-      const turn = min(.052, depth * lever / (1 / b.invI + lever * lever));
-      if (turn > .00001) {
-        b.basis = compose(rot(scale(torque, 1 / lever), turn, V()), b.basis);
-        lift = max(0, depth - turn * lever);
-      }
-    }
-    b.com[1] += lift;
+    b.com[1] += depth;
     const N = water ? UP : unit([
       height(tip[0] - .17, tip[2]) - height(tip[0] + .17, tip[2]),
       1.06,
       height(tip[0], tip[2] - .17) - height(tip[0], tip[2] + .17),
     ]);
+    balanced = depth - min(base, end) < .024;
     contactSpeed = landWood(b, limb, N, water, balanced);
     b.rest += h;
   }
@@ -1588,10 +1565,10 @@ function freeStep(b, h) {
   const speed = length3(b.omega);
   if (speed > .0001) b.basis = compose(rot(scale(b.omega, 1 / speed), speed * h, V()), b.basis);
   const extent = vecBy(b.basis, b.half);
-  const touch = b.shape ? looseTwigContact(b) : branchContact(b.com, extent, b.r, b.probes);
+  const touch = branchContact(b.com, extent, b.r, b.probes);
   if (touch) {
     const { depth, side, water, balanced } = touch;
-    const arm = touch.arm || scale(extent, side), point = add(b.com, arm), [px, , pz] = point;
+    const arm = scale(extent, side), point = add(b.com, arm), [px, , pz] = point;
     const normal = water ? UP : unit([
       height(px - .12, pz) - height(px + .12, pz),
       .48,
@@ -1600,7 +1577,6 @@ function freeStep(b, h) {
     b.com[1] += depth;
     const incoming = landWood(b, arm, normal, water, balanced);
     if (incoming > 0) strike(point, incoming, b, water);
-    if (b.flex) kickFlex(b, extent, normal, side, incoming, water);
     b.rest += h;
     if (b.rest > .1 && length3(b.v) < .25 && length3(b.omega) < .8 && (balanced || b.rest > 2.2)) {
       sleepWood(b);
@@ -1614,55 +1590,22 @@ function advanceBodies(dt) {
   for (let i = 1; i < sim.bodies.length; i++) {
     const b = sim.bodies[i];
     b.prev = b.M;
-    const bending = !!b.flex;
-    const articulated = b.forks && !b.forks.settled;
-    if (articulated) b.forks.motion = 0;
     if (b.free) {
-      if (b.moving || bending || articulated) {
+      if (b.moving) {
         sim.bodyWake = 2;
         b.age += dt;
-        for (let sub = 0; sub < 3; sub++) {
-          const initial = articulated ? b.com[1] : 0;
-          if (b.moving) {
-            if (b.fracture) crownStep(b, dt / 3);
-            else freeStep(b, dt / 3);
-          }
-          if (b.flex) {
-            stepFlex(b, dt / 3);
-            poseFlex(b);
-          }
-          if (articulated) detachedForkStep(b, dt / 3, initial - b.com[1]);
+        for (let sub = 0; sub < 3 && b.moving; sub++) {
+          if (b.fracture) crownStep(b, dt / 3);
+          else freeStep(b, dt / 3);
         }
         if (b.fracture) shedGroundedLimbs(b);
       }
-    } else {
-      const parent = sim.bodies[b.parent];
-      b.M = parent.M;
-      if (bending) {
-        sim.bodyWake = 2;
-        carriedFlex(b, dt, parent.asleep);
-        poseFlex(b, parent.asleep);
-      }
-    }
-    const pivoting = b.forks && advanceForks(b, dt);
-    if (pivoting) sim.bodyWake = 2;
-    if (b.M === b.prev && !bending && !pivoting) continue;
+    } else b.M = sim.bodies[b.parent].M;
+    if (b.M === b.prev) continue;
     for (const id of b.fuel) {
       const n = sim.nodes[id];
-      // The small bending of the base displaces visible emissions.
-      // An articulated leaf cluster moves its entire thermal cell.
-      const child = n.fork !== undefined && b.forks ? b.forks.parts[n.fork - b.rig.first] : null;
-      if (child) {
-        n.emitter = null;
-        let joint = child;
-        while (joint && !joint.piece) {
-          joint = joint.shape.local < 0 ? null : b.forks.parts[joint.shape.local];
-        }
-        n.detached = joint ? MAX_BODIES + joint.shape.index : 0;
-      } else n.emitter = b.flex ? flexPoint(b, n.home) : null;
-      if (b.M === b.prev && !child) continue;
       n.oldPos = n.p;
-      n.p = by(child ? child.M : b.M, n.home);
+      n.p = by(b.M, n.home);
       if (sim.tick > 1) {
         n.displaced = true;
         sim.dirtyGrid = true;
@@ -1670,578 +1613,6 @@ function advanceBodies(dt) {
       setStencil(n);
     }
   }
-}
-
-
-// ── FLEX ──
-// The root of each moving limb follows its rigid support. Two bending
-// modes carry strain along the wood, with a lighter response at the tips.
-// All parameters come from the actual branch and consume no random draws.
-function startFlex(b, br, axis = null) {
-  if (b.rig) beginForks(b);
-  const wood = sim.nodes[br.wood], L = 2 * length3(b.half);
-  const slender = sm(9, 34, L / (br.r + .009));
-  const give = (.58 + .42 * slender) * (1 - .22 * wood.damage);
-  const frequency = clamp(
-    19.6 * sqrt(br.strength / (br.weight * max(.61, L))) * (1.17 - .17 * slender),
-    12,
-    26,
-  );
-  const limit = min(.32, L * .16) * give;
-  const projection = scale(b.half, 2 / (L * L));
-  // The severed end starts turning before the tips. Their inertia makes
-  // them trail that motion, with a little torsion from asymmetric growth.
-  const recoil = axis ? madd(scale(cross(b.omega, axis), -1), cross(axis, UP), .66 * sin(wood.phase)) : V();
-  const impulse = scale(unit(recoil), limit * frequency * clamp(.44 + .23 * length3(recoil), .55, 1.12));
-  b.flex = {
-    projection,
-    origin: -dot(projection, b.a),
-    L,
-    frequency,
-    limit,
-    ratio: 1.68 + .24 * br.weight,
-    twist: .29 * sin(wood.phase + .23),
-    damping: .118 + .056 * wood.damage,
-    main: b.flex?.main || V(),
-    v: add(b.flex?.v || V(), impulse),
-    tip: b.flex?.tip || V(),
-    w: madd(b.flex?.w || V(), impulse, -.42),
-    carriedVelocity: V(),
-    bend: b.flex?.bend || V(),
-    tail: b.flex?.tail || V(),
-  };
-}
-// Transfer only a fraction of the local strike into flex. A distal hit
-// kicks the tip first, a proximal one puts strain into the thicker shaft.
-function kickFlex(b, extent, normal, side, incoming, water) {
-  const f = b.flex;
-  if (!f || incoming < .8) return;
-  const axis = scale(extent, 2 / f.L);
-  const direction = madd(normal, cross(axis, normal), f.twist);
-  const energy = sm(.8, 7.8, incoming) * (water ? .43 : 1) / (1 + 2 * b.rest);
-  const kick = scale(direction, f.limit * f.frequency * 1.27 * energy);
-  f.v = madd(f.v, kick, .94 - .19 * side);
-  f.w = madd(f.w, kick, .25 + .61 * side);
-}
-// The solid portion of a falling tree carries its branches. A sudden
-// change of the carrier's motion bends their tips against that change.
-function carriedFlex(b, dt, quiet) {
-  const f = b.flex;
-  const velocity = scale(sub(by(b.M, b.b), by(b.prev, b.b)), 1 / dt);
-  const reversal = sub(f.carriedVelocity, velocity);
-  const gain = min(.54, f.limit * f.frequency / max(.001, length3(reversal)));
-  f.v = madd(f.v, reversal, gain);
-  f.w = madd(f.w, reversal, -.37 * gain);
-  f.carriedVelocity = velocity;
-  for (let i = 0; i < 3; i++) stepFlex(b, dt / 3, velocity, quiet);
-}
-function stepFlex(b, h, velocity = b.v, quiet = b.rest) {
-  const f = b.flex;
-  const axis = scale(vecBy(b.M, b.half), 2 / f.L);
-  const wind = sub([sim.windX, 0, sim.windZ], velocity);
-  const drag = quiet ? 0 : min(1.26, .083 * length3(wind));
-  const rate = f.frequency, fast = rate * f.ratio;
-  const damping = f.damping + (quiet ? .128 : 0);
-  // Semi-implicit integration at 90 Hz. Project out axial motion so the
-  // shaft bends in space instead of stretching as the branch tumbles.
-  const a = madd(scale(wind, drag), f.main, -rate * rate);
-  const tipA = madd(scale(a, -.29), f.tip, -fast * fast);
-  function normal(p) {
-    return madd(p, axis, -dot(p, axis));
-  }
-  f.v = normal(madd(scale(f.v, 1 - 2 * damping * rate * h), a, h));
-  f.w = normal(madd(scale(f.w, 1 - 2 * damping * fast * h), tipA, h));
-  f.main = normal(madd(f.main, f.v, h));
-  f.tip = normal(madd(f.tip, f.w, h));
-}
-// Use the same basis for the surface and its emission points. The cut end has
-// zero displacement and slope. The finer outer wood has a second mode.
-function flexWeight(u) {
-  return u * u * (1.5 - .5 * u);
-}
-function flexPoint(b, p) {
-  const q = by(b.M, p), f = b.flex;
-  if (!f) return q;
-  const u = clamp(dot(f.projection, p) + f.origin, 0, 1.15);
-  return madd(q, madd(f.bend, f.tail, u), flexWeight(u));
-}
-function poseFlex(b, quiet = b.asleep) {
-  const f = b.flex;
-  if (quiet && length3(f.main) + length3(f.tip) + (length3(f.v) + length3(f.w)) / f.frequency < .002) {
-    b.flex = null;
-    return;
-  }
-  const bound = length3(f.main) + length3(f.tip);
-  const k = min(1, f.limit / max(.00001, bound));
-  const extent = vecBy(b.M, b.half);
-  f.bend = scale(f.main, k);
-  const distal = scale(f.tip, k), tip = add(f.bend, distal);
-  // A second-order axial correction keeps arc length approximately fixed.
-  f.tail = madd(distal, extent, -1.21 * dot(tip, tip) / (f.L * f.L));
-  const [x, y, z] = b.free ? b.com : by(b.M, b.mid);
-  if (
-    aboveBanks(
-      abs(x) + abs(extent[0]) + f.limit,
-      y - abs(extent[1]) - b.r - f.limit,
-      z - abs(extent[2]) - f.limit,
-    )
-  ) return;
-  // Limit the displacement of the beam against the actual bank and creek.
-  // Its rigid supports, collision impulses and sleep state stay untouched.
-  let lift = 0;
-  for (let i = 1; i <= b.probes; i++) {
-    const u = i / b.probes, s = 2 * u - 1, w = flexWeight(u);
-    const dx = f.bend[0] + u * f.tail[0], dy = f.bend[1] + u * f.tail[1], dz = f.bend[2] + u * f.tail[2];
-    const floorY = max(.014, height(x + s * extent[0] + w * dx, z + s * extent[2] + w * dz));
-    lift = max(lift, (floorY + b.r - y - s * extent[1]) / w - dy);
-  }
-  f.bend[1] += lift;
-}
-
-
-// ── FORKS ──
-// Structural topology follows the same points as the procedural bark.
-// The proximal shaft is the heavy rigid support. Each child can pivot about
-// its own collar or lose it and become a separate piece of falling timber.
-const MAX_FORKS = 12288;
-function forkBase(br, end) {
-  const b = sim.bodies[br.body];
-  b.b = end;
-  b.mid = lerp(b.a, end, .5);
-  b.half = scale(sub(end, b.a), .5);
-  b.probes = max(2, ceil(length3(b.half) / .11));
-  b.rig = { wood: br.wood, length: br.length, first: sim.forkCount, links: [], owner: br.tree };
-  return b.id;
-}
-function addFork(br, parent, path, r, endRadius, leader = false) {
-  const base = sim.bodies[br.body], rig = base.rig;
-  const index = sim.forkCount++;
-  if (index >= MAX_FORKS) throw Error('Forest exceeds twig capacity');
-  sim.forkFrames.push(null);
-  const a = path[0], b = path.at(-1), diff = sub(b, a), length = length3(diff);
-  const local = parent < 0 ? -1 : parent - rig.first;
-  // Growth, material and knots are repeatable. Fire, wind and landing
-  // still determine which branch junction, if any, actually fails.
-  const noise = rnd(sim.seed ^ Math.imul(br.body, 1736339) ^ Math.imul(index + 1, 1375379));
-  const radius = clamp(r * .67, .012, .096);
-  const bulk = clamp(r / (.032 + .021 * length), .19, 1.32);
-  const grain = noise(.76, 1.32) * br.strength;
-  const mass = length * (.038 + 388 * r * r);
-  const natural = clamp((13 + 14 * bulk) * sqrt(grain / max(.61, length)), 11, 43);
-  const shape = {
-    a,
-    b,
-    length,
-    path,
-    dir: scale(diff, 1 / length),
-    index,
-    local,
-    r,
-    radius,
-    endRadius,
-    leader,
-    bulk,
-    grain,
-    mass,
-    natural,
-    seed: noise(-1, 1),
-    strength: noise(.72, 1.27),
-  };
-  // Include the bends themselves and sample long segments between them.
-  shape.probes = [{ home: a, rel: scale(diff, -.5), at: 0, radius }];
-  const mid = lerp(a, b, .5);
-  for (let j = 1; j < path.length; j++) {
-    const steps = max(1, ceil(length3(sub(path[j], path[j - 1])) / .185));
-    for (let i = 1; i <= steps; i++) {
-      const home = i === steps ? path[j] : lerp(path[j - 1], path[j], i / steps);
-      const at = (j - 1 + i / steps) / (path.length - 1);
-      shape.probes.push({ home, rel: sub(home, mid), at, radius: mix(radius, max(.01, endRadius), at) });
-    }
-  }
-  rig.links.push(shape);
-  return MAX_BODIES + index;
-}
-function pineSpurs(br, m, q, a, r, tone) {
-  if (br.length < .91 || r < .021) return;
-  const draw = R;
-  R = rnd(sim.seed ^ Math.imul(br.body, 0x4c231d));
-  const count = br.length > 1.47 ? 2 : 1;
-  const flip = R() < .5 ? -1 : 1;
-  for (let j = 0; j < count; j++) {
-    const side = (j ? -1 : 1) * flip;
-    const v = br.length * R(.225, .41);
-    const end = add(m, radial(a + side * R(.55, 1.12), v, v * R(-.33, .24)));
-    const elbow = madd(lerp(m, end, .52), UP, -v * .12);
-    const w = max(.014, r * R(.31, .46));
-    const slot = addFork(br, -1, [m, elbow, end], w, .005, false);
-    wood([m, elbow, end], [w, w * .65, .005], slot, br.wood, 0, 4, tone);
-  }
-  R = draw;
-}
-const invVector = (frame, p) => [dot(frame[0], p), dot(frame[1], p), dot(frame[2], p)];
-function clipped(v, r) {
-  const n = dot(v, v);
-  return n > r * r ? scale(v, r / sqrt(n)) : v;
-}
-function beginForks(b) {
-  if (!b.rig) return;
-  if (b.forks) {
-    b.forks.settled = false;
-    b.forks.quiet = 0;
-    return;
-  }
-  b.forks = {
-    quiet: 0,
-    settled: false,
-    parts: b.rig.links.map((s) => ({
-      shape: s,
-      M: b.M,
-      angle: V(),
-      rate: V(),
-      set: V(),
-      lastRef: by(b.M, s.b),
-      refV: null,
-      hit: false,
-      work: 0,
-      fold: 0,
-      tipSpeed: 0,
-      contactTime: 0,
-      piece: null,
-    })),
-  };
-  supportedWood(b.forks);
-}
-function supportedWood(f) {
-  // Re-evaluate the mass and farthest tip supported by each live joint.
-  // Once a fork breaks it no longer contributes to proximal inertia.
-  for (const part of f.parts) {
-    const s = part.shape;
-    part.load = s.mass;
-    part.reach = s.length;
-    let parent = s.local;
-    if (part.piece) continue;
-    while (parent >= 0) {
-      const up = f.parts[parent];
-      up.load += s.mass;
-      up.reach = max(up.reach, length3(sub(s.b, up.shape.a)));
-      if (up.piece) break;
-      parent = up.shape.local;
-    }
-  }
-}
-function forkMatrix(parent, s, angle, anchor) {
-  const length = length3(angle);
-  let frame;
-  if (length < 1e-6) frame = [parent[0], parent[1], parent[2], V()];
-  else {
-    const orient = rot(scale(angle, 1 / length), length, V());
-    frame = [vecBy(parent, orient[0]), vecBy(parent, orient[1]), vecBy(parent, orient[2]), V()];
-  }
-  frame[3] = sub(anchor, vecBy(frame, s.a));
-  return frame;
-}
-
-// Probe the actual crooked span and its outer tip. The first contacting
-// twig can take the shock while the main shaft is still above the bank.
-function twigContact(s, M) {
-  const end = by(M, s.b);
-  if (aboveBanks(abs(end[0]) + s.length, end[1] - s.length - s.radius, end[2] - s.length)) return null;
-  let deepest = 0, out = null;
-  for (let j = 1; j < s.probes.length; j++) {
-    const sample = s.probes[j], world = by(M, sample.home);
-    const x = world[0], y = world[1], z = world[2];
-    if (aboveBanks(x, y - sample.radius, z)) continue;
-    const ground = height(x, z), d = max(.014, ground) + sample.radius - y;
-    if (d > deepest) {
-      deepest = d;
-      out = { world, home: sample.home, depth: d, at: sample.at, water: ground < .014 };
-    }
-  }
-  if (!out) return null;
-  const [x, y, z] = out.world;
-  out.normal = out.water
-    ? UP
-    : unit([height(x - .085, z) - height(x + .085, z), .256, height(x, z - .085) - height(x, z + .085)]);
-  return out;
-}
-function looseTwigContact(piece) {
-  const { shape, com, basis } = piece;
-  let depth = 0, arm = null, left = -Infinity, right = -Infinity, water = false;
-  for (const q of shape.probes) {
-    const d = vecBy(basis, q.rel), x = com[0] + d[0], y = com[1] + d[1], z = com[2] + d[2];
-    if (aboveBanks(x, y - q.radius, z)) continue;
-    const bank = height(x, z), delta = max(.014, bank) + q.radius - y;
-    if (q.at <= .53) left = max(left, delta);
-    if (q.at >= .47) right = max(right, delta);
-    if (delta > depth) {
-      depth = delta;
-      arm = d;
-      water = bank < .014;
-    }
-  }
-  return arm ? { depth, arm, water, balanced: depth - min(left, right) < .012 } : null;
-}
-// Rewind the separating child to first touch inside this mechanical step.
-// It inherits the pre-impact motion without a vertical teleport. Rebuild
-// the basis at the contact fraction to avoid stretching a whole subtree.
-function contactPose(old, frame, shape, block) {
-  if (!block || block.depth < .002) return frame;
-  const start = by(old, block.home);
-  const y0 = max(.014, height(start[0], start[2]));
-  const gap = max(0, start[1] - y0 - mix(shape.radius, max(.01, shape.endRadius), block.at));
-  const t = gap / (gap + block.depth);
-  const x = unit(lerp(old[0], frame[0], t));
-  const z = unit(cross(x, lerp(old[1], frame[1], t)));
-  const m = [x, cross(z, x), z, V()];
-  m[3] = sub(lerp(by(old, shape.a), by(frame, shape.a), t), vecBy(m, shape.a));
-  return m;
-}
-function snapOff(b, part, frame, old, hit, h, stress) {
-  const s = part.shape, mid = lerp(s.a, s.b, .5), half = scale(sub(s.b, s.a), .5);
-  const origin = by(frame, s.a), center = by(frame, mid);
-  const radius = max(.014, s.radius * .82);
-  const pivotV = scale(sub(origin, by(old, s.a)), 1 / h);
-  const vel = scale(sub(center, by(old, mid)), 1 / h);
-  // Inherit tangential velocity and release only a small portion of the
-  // stored bending energy. Damp the normal component at the striking end.
-  const normal = hit.normal;
-  const slide = madd(vel, normal, -dot(vel, normal));
-  const direction = unit(sub(center, origin));
-  const cast = unit(madd(direction, normal, -dot(direction, normal)));
-  const speed = min(.96, .14 + .31 * stress) * (hit.water ? .48 : 1);
-  const v = madd(madd(scale(slide, .58), cast, speed), normal, clamp(dot(vel, normal) * .16, -.55, .34));
-  const spin = scale(cross(direction, sub(vel, pivotV)), 1 / max(.16, s.length * .62));
-  const twist = madd(spin, cross(direction, normal), s.seed * .52);
-  const piece = part.piece = {
-    mode: 'tip',
-    fracture: null,
-    flex: null,
-    free: true,
-    a: s.a,
-    b: s.b,
-    shape: s,
-    M: frame,
-    basis: [frame[0], frame[1], frame[2], V()],
-    mid,
-    half,
-    com: center,
-    probes: max(2, ceil(s.length / .22)),
-    r: radius,
-    invI: 1 / max(.008, dot(half, half) / 3 + .53 * radius * radius),
-    v: clipped(v, 3.65),
-    omega: clipped(twist, 4.9),
-    rest: 0,
-    impacted: false,
-    fuel: [],
-    moving: true,
-    asleep: false,
-  };
-  supportedWood(b.forks);
-  part.M = piece.M;
-  part.breakTime = sim.time;
-  part.breakPoint = origin;
-  part.breakAngle = length3(part.angle);
-  sim.severed[s.index] = 1;
-  sim.stats.brokenTips++;
-  if (s.length > .62 && s.r > .018) emitEvent('snap', origin, clamp(s.r * 7, .18, .49));
-  if (sim.nodes[b.rig.wood].temp > .4 && s.length > .39) burst(origin, .31, 3);
-}
-function forkReaction(b, part, point, normal, speed, effort) {
-  const s = part.shape;
-  const momentum = clamp(speed + .47 * effort, 0, 13);
-  if (s.local >= 0) {
-    const above = b.forks.parts[s.local];
-    if (above.piece) return;
-    const pivot = by(above.M, above.shape.a);
-    const axis = invVector(above.M, cross(sub(point, pivot), normal));
-    const coupling = clamp(part.load / (part.load + above.load), .045, .6);
-    above.rate = madd(above.rate, unit(axis), min(3.6, momentum * coupling * .74));
-  } else if (b.free && b.moving && b.v[1] < 0) {
-    const lever = sub(point, b.com);
-    const mass = length3(b.half) * 2 * (.038 + 400 * b.r * b.r);
-    const impulse = min(-.48 * b.v[1], 1.82, momentum * .66 * part.load / (mass + part.load));
-    b.v = madd(b.v, normal, impulse);
-    const torque = cross(lever, normal);
-    b.omega = madd(b.omega, torque, .57 * impulse / (1 / b.invI + dot(torque, torque)));
-  }
-}
-
-function advanceTine(b, p, base, h, damage) {
-  const s = p.shape, old = p.M;
-  if (p.piece) {
-    if (p.piece.moving) freeStep(p.piece, h);
-    p.M = p.piece.M;
-    return p.piece.moving ? 1 : 0;
-  }
-  const parent = s.local < 0 ? base : b.forks.parts[s.local].M;
-  const pivot = by(parent, s.a);
-  const nominal = by(parent, s.b);
-  const refV = scale(sub(nominal, p.lastRef), 1 / h);
-  const delta = p.refV ? sub(p.refV, refV) : V();
-  p.lastRef = nominal;
-  p.refV = refV;
-  // A transverse rotational spring. The acceleration of the fork itself
-  // cancels gravity in free fall, but loads the joint again when it stops.
-  delta[1] -= 9.81 * h;
-  const gust = (b.asleep || b.rest ? 0 : .055) * h;
-  delta[0] += (sim.windX - refV[0]) * gust;
-  delta[2] += (sim.windZ - refV[2]) * gust;
-  const acceleration = cross(s.dir, invVector(parent, delta));
-  const inertia = sqrt(s.mass / p.load);
-  const freq = s.natural * (1 - .19 * damage) * (.53 + .47 * inertia);
-  const rateLimit = min(13.5, (4.2 + inertia * 1.6) / p.reach);
-  const budget = h * rateLimit;
-  const damp = p.hit ? .53 : .27 + .066 * damage;
-  const drive = clipped(scale(acceleration, .71 / max(.34, s.length)), 2.94);
-  const rest = sub(p.set, p.angle);
-  p.rate = clipped(
-    scale(madd(add(p.rate, drive), rest, freq * freq * h), 1 / (1 + 2 * damp * freq * h)),
-    rateLimit,
-  );
-  const startAngle = p.angle;
-  p.angle = clipped(madd(p.angle, p.rate, h), 1.66);
-  let frame = forkMatrix(parent, s, p.angle, pivot);
-  let hit = twigContact(s, frame);
-  const before = hit;
-  if (hit) {
-    // Reorient toward the free side of the collision, preserving length.
-    // A near-axial strike has a vanishing cross product; buckle to the
-    // side of the joint's prior bend or its parent's growth direction.
-    const initial = by(old, hit.home);
-    const speed = clamp(dot(sub(initial, hit.world), hit.normal) / h, 0, 17);
-    const first = !p.hit;
-    p.contactTime += h;
-    p.tipSpeed = max(p.tipSpeed, speed);
-    let correction = 0;
-    for (let i = 0; i < 4 && hit && hit.depth > .00022; i++) {
-      const arm = sub(hit.world, pivot), axis = cross(arm, hit.normal);
-      const magnitude = length3(axis);
-      let local = invVector(parent, axis);
-      if (magnitude < .036 * s.length) {
-        if (length3(p.angle) > .05) local = p.angle;
-        else local = unit(cross(s.dir, [.5 + s.seed, .25, -.74]));
-      }
-      const turn = unit(local);
-      // More travel is available for a tip that is actively pressing
-      // into soil, still bounded by the inertia of all its descendants.
-      const allowed = max(budget, min(.22, .106 / p.reach));
-      const change = min(allowed, hit.depth / max(.055, magnitude) * 1.015);
-      if (change < .00004) break;
-      const toward = dot(turn, p.rate);
-      if (toward < 0) p.rate = madd(p.rate, turn, -1.075 * toward);
-      const attempt = clipped(madd(p.angle, turn, change), 1.66);
-      const limited = add(startAngle, clipped(sub(attempt, startAngle), allowed));
-      const swept = length3(sub(p.angle, limited));
-      if (swept < .00003) break;
-      correction += swept;
-      p.angle = limited;
-      frame = forkMatrix(parent, s, p.angle, pivot);
-      hit = twigContact(s, frame);
-    }
-    const angle = length3(p.angle);
-    const leverage = before.at * min(1.35, s.length / .75);
-    const drive = first || speed > 1.4 ? speed : 0;
-    const support = p.connected ? b.forks.drop : 0;
-    const unsolved = max(0, (hit?.depth || 0) - support);
-    if (p.connected && hit) b.forks.load = max(b.forks.load, hit.depth);
-    const compression = correction * freq * .65 + drive * leverage + min(3, (hit?.depth || 0) / h);
-    if (compression > .85) forkReaction(b, p, before.world, before.normal, drive, correction * freq);
-    if (first && speed > .42) {
-      const axis = unit(invVector(parent, cross(sub(before.world, pivot), before.normal)));
-      p.rate = madd(p.rate, axis, min(6.4, speed * .63) * (before.water ? .18 : 1));
-    }
-    // The weakest collars can fail after a sharp flex. Tough wood takes
-    // a small plastic set or springs back. Contact energy, bark loss and
-    // the actual deflection enter independently of the age of the fire.
-    const dry = 1 - .34 * damage;
-    const limit = clamp(
-      (.78 + .57 * s.bulk) * s.strength * sqrt(s.grain) * dry * (s.leader ? 1.21 : 1),
-      .34,
-      1.47,
-    );
-    const impact = before.water ? .29 : 1;
-    const load = impact *
-      (max(0, angle / limit - .63) * .11 + max(0, compression - 2.15) * .035 * (.65 + .48 * damage));
-    p.work = min(2, p.work * .972 + load);
-    p.fold = max(p.fold, angle);
-    const trapped = unsolved > .027;
-    if (
-      (angle > limit && p.work > .42 && (!before.water || angle > 1.05)) ||
-      (angle > limit * .67 && p.work > 1.54 && angle > .34) ||
-      (trapped && angle > 1.35) ||
-      (trapped && unsolved > .05 + .018 * s.bulk)
-    ) {
-      const tear = contactPose(old, frame, s, hit);
-      snapOff(b, p, tear, old, before, h, p.work);
-      return 1;
-    }
-    if (angle > .19) p.set = lerp(p.set, p.angle, min(.19, h * (1 + 6 * damage) * angle));
-    p.rate = scale(p.rate, before.water ? .58 : .83);
-  } else {
-    p.work *= .972;
-  }
-  p.hit = !!before;
-  p.M = frame;
-  // Effective movement for the sleep test. Stored static strain alone does
-  // not keep a crushed branch awake.
-  const deltaTip = sub(by(frame, s.b), by(old, s.b));
-  return dot(deltaTip, deltaTip) / (h * h);
-}
-// Solve contact through the whole chain before the next gravity step.
-// Descendants transmit a reaction back to the piece carrying their mass.
-function solveForkStep(b, base, h, carrierDrop) {
-  const f = b.forks, damage = sim.nodes[b.rig.wood].damage;
-  f.load = 0;
-  f.drop = b.free && b.moving && !b.rest ? max(0, carrierDrop) : 0;
-  for (const p of f.parts) {
-    const k = p.shape.local;
-    p.connected = !p.piece && (k < 0 || f.parts[k].connected);
-    f.motion = max(f.motion, advanceTine(b, p, base, h, damage));
-    if (p.piece) p.connected = false;
-  }
-  if (f.load > .0002 && b.free && b.moving && !b.rest && carrierDrop > 0) {
-    // A tip can arrest the downward stroke but cannot make a heavy base
-    // spring upwards. Any further compression has to bend the joint.
-    const yieldY = min(f.load, carrierDrop);
-    b.com[1] += yieldY;
-    b.M[3][1] += yieldY;
-    for (const p of f.parts) if (p.connected) p.M[3][1] += yieldY;
-    b.v[1] += min(max(0, -b.v[1]), yieldY * .87 / h);
-    b.omega = scale(b.omega, 1 / (1 + min(.82, yieldY * 3.2)));
-  }
-}
-function detachedForkStep(b, h, drop) {
-  const base = [b.M[0], b.M[1], b.M[2], V()];
-  const point = flexPoint(b, b.b);
-  base[3] = sub(point, vecBy(base, b.b));
-  solveForkStep(b, base, h, drop);
-}
-function advanceForks(b, dt) {
-  const f = b.forks;
-  if (!f || f.settled) return false;
-  const parentDone = b.free ? b.asleep : sim.bodies[b.parent].asleep;
-  if (!b.free) {
-    // Interpolate the crown motion over the same three contact substeps.
-    const point = flexPoint(b, b.b), last = f.point || by(b.prev, b.b);
-    f.point = point;
-    for (let k = 1; k <= 3; k++) {
-      const t = k / 3;
-      let base;
-      if (k !== 3 && b.M !== b.prev) {
-        const x = unit(lerp(b.prev[0], b.M[0], t));
-        const z = unit(cross(x, lerp(b.prev[1], b.M[1], t)));
-        base = [x, cross(z, x), z, V()];
-      } else base = [b.M[0], b.M[1], b.M[2], V()];
-      base[3] = sub(lerp(last, point, t), vecBy(base, b.b));
-      solveForkStep(b, base, dt / 3, 0);
-    }
-  }
-  for (const p of f.parts) sim.forkFrames[p.shape.index] = p.M;
-  f.quiet = parentDone && !b.flex ? f.quiet + dt : 0;
-  if (
-    f.quiet > .16 && (f.motion < .0016 || f.quiet > 2.4) && f.parts.every((p) => !p.piece || p.piece.asleep)
-  ) f.settled = true;
-  return true;
 }
 
 
@@ -2653,29 +2024,8 @@ function wood(
 ) {
   const a = R(0, tau), grooves = Array.from({ length: steps }, () => R(.84, 1.14));
   let prev, basis, dist = 0, start = R(0, 8);
-  const parts = Array.isArray(body) ? body : null;
-  const material = [BARK, parts ? parts[0] : body, tone, 0];
+  const material = [BARK, body, tone, 0];
   for (let k = 0; k < path.length; k++) {
-    // Duplicate the exact shared edge where two spans can move separately.
-    // The two copies have identical bark, normals and positions at rest.
-    // Each triangle belongs to a single piece even after a fork tears.
-    if (parts && k > 1 && parts[k - 1] !== material[1]) {
-      const old = prev, collar = material[1];
-      prev = vcount;
-      material[1] = parts[k - 1];
-      for (let j = 0; j <= steps; j++) {
-        const i = (old + j) * stride;
-        vertex(
-          [verts[i], verts[i + 1], verts[i + 2]],
-          [verts[i + 3], verts[i + 4], verts[i + 5]],
-          [BARK, material[1], tone, verts[i + 9]],
-          verts[i + 10],
-          verts[i + 11],
-          verts[i + 12],
-          -collar,
-        );
-      }
-    }
     const p = path[k], last = k === path.length - 1;
     const dir = unit(sub(path[last ? k : k + 1], path[k ? k - 1 : 0]));
     if (!basis) basis = abs(dir[2]) > .8 ? V(1) : V(0, 0, 1);
@@ -3208,15 +2558,11 @@ function pineCrown(tree, back) {
         continue;
       }
       const b = limb(tree, k, o, q, thick);
-      const base = forkBase(b, m);
-      const tip = addFork(b, -1, [m, q], thick * .69, .011, true);
-      wood([o, m, q], [thick, thick * .69, .011], [base, tip], b.wood, 0, 5, tone);
-      pineSpurs(b, m, q, a, thick, tone);
+      wood([o, m, q], [thick, thick * .69, .011], b.body, b.wood, 0, 5, tone);
       const size = clamp(radius * .47 + .23, .38, 1.36);
       const c = leafCluster(tree, b, lerp(m, q, .38), 'needles', size);
       fronds(o, m, a, size, b.body, c, R(.23, .54), back ? 2 : 3);
-      sim.nodes[c].fork = tip - MAX_BODIES;
-      fronds(m, q, a, size * .93, tip, c, R(.35, .68), 3);
+      fronds(m, q, a, size * .93, b.body, c, R(.35, .68), 3);
     }
   }
 }
@@ -3224,24 +2570,14 @@ function broadCrown(tree, back) {
   const { path, r, tone, foreground } = tree;
   const reach = R(.77, 1.03) * (foreground ? .89 : 1);
   const start = R(0, tau);
-  function twig(br, o, ang, l, rise, w, layer, parent = -1) {
+  function twig(br, o, ang, l, rise, w, layer) {
     const m = add(o, radial(ang, l * .38, rise * R(.12, .51))),
       b = add(m, radial(ang + R(-.39, .34), l * .31, rise * .17));
     const tip = add(o, radial(ang + R(-.22, .22), l, rise));
-    let frames;
-    if (layer === 2) {
-      const base = forkBase(br, m);
-      const mid = addFork(br, -1, [m, b], w * .76, w * .50, true);
-      const end = addFork(br, mid - MAX_BODIES, [b, tip], w * .50, w * .16, true);
-      frames = [base, mid, end];
-    } else {
-      const twigFrame = addFork(br, parent, [o, m, b, tip], w, w * .16, false);
-      frames = [twigFrame, twigFrame, twigFrame];
-    }
     wood(
       [o, m, b, tip],
       [w, w * .76, w * .5, w * .16],
-      frames,
+      br.body,
       br.wood,
       0,
       layer === 2 ? 7 : 4,
@@ -3250,23 +2586,13 @@ function broadCrown(tree, back) {
     if (layer > 0) {
       for (let j = 0; j < 3; j++) {
         const dir = ang + (j === 0 ? -1 : j === 1 ? 1 : 0) * R(.56, 1.27);
-        twig(
-          br,
-          [m, b, tip][j],
-          dir,
-          l * R(.42, .69),
-          R(.34, .92) * l,
-          w * R(.39, .62),
-          layer - 1,
-          frames[j] === br.body ? -1 : frames[j] - MAX_BODIES,
-        );
+        twig(br, [m, b, tip][j], dir, l * R(.42, .69), R(.34, .92) * l, w * R(.39, .62), layer - 1);
       }
     } else {
       if (R() < .15 || l < .14) return;
       const size = clamp((l + .53) * R(1, 1.57), .68, 2.12);
       const center = madd(lerp(b, tip, .38), UP, -.14);
       const state = leafCluster(tree, br, madd(center, UP, size * .37), 'leaf', size * .88, .91);
-      sim.nodes[state].fork = frames[2] - MAX_BODIES;
       for (let i = 0; i < (back ? 2 : 3); i++) {
         const az = R(-1.04, 1.04),
           q = add(center, radial(R(0, tau), R(.01, size * .36), R(-.3, .24) * size));
@@ -3279,7 +2605,7 @@ function broadCrown(tree, back) {
           LEAF,
           floor(R(16, 28)),
           tone + R(-.2, .2),
-          frames[2],
+          br.body,
           state,
           R(0, .26),
           .4,
@@ -3297,7 +2623,7 @@ function broadCrown(tree, back) {
           IVY,
           floor(R(56, 64)),
           .21,
-          frames[2],
+          br.body,
           state,
           .0,
           .39,
@@ -3446,24 +2772,11 @@ function fineDetail() {
       const tip = add(root, [-side * 1.87, .39, .31]);
       const branch = limb(anchor, k, root, tip, .094);
       const foliage = leafCluster(anchor, branch, tip, 'needles', .81);
-      const base = forkBase(branch, trunkEdge);
-      const second = addFork(branch, -1, [trunkEdge, elbow], .097, .052, true);
-      const end = addFork(branch, second - MAX_BODIES, [elbow, tip], .052, .013, true);
-      sim.nodes[foliage].fork = end - MAX_BODIES;
-      wood(
-        [root, trunkEdge, elbow, tip],
-        [.11, .097, .052, .013],
-        [base, second, end],
-        branch.wood,
-        0,
-        7,
-        .18,
-      );
+      wood([root, trunkEdge, elbow, tip], [.11, .097, .052, .013], branch.body, branch.wood, 0, 7, .18);
       for (let i = 0; i < 5; i++) {
         const p = lerp(elbow, tip, i * .19), q = add(p, [-side * R(.23, .62), R(-.55, .35), R(.03, .43)]);
-        const twig = addFork(branch, end - MAX_BODIES, [p, q], .027, .007, false);
-        wood([p, q], [.027, .007], twig, branch.wood, 0, 4, .22);
-        if (i < 4) fronds(p, q, 0, R(.25, .53), twig, foliage, .21, 2);
+        wood([p, q], [.027, .007], branch.body, branch.wood, 0, 4, .22);
+        if (i < 4) fronds(p, q, 0, R(.25, .53), branch.body, foliage, .21, 2);
       }
       for (let i = 0; i < 4; i++) {
         const q = lerp(elbow, tip, R(.01, .95)), len = R(.29, 1.27);
@@ -3476,7 +2789,7 @@ function fineDetail() {
           IVY,
           floor(R(56, 64)),
           .22,
-          end,
+          branch.body,
           foliage,
         );
       }
@@ -3528,7 +2841,7 @@ function sameStand(w, opts) {
 function forkStand(w) {
   const cells = w.cells.map((c) => ({ ...c }));
   const nodes = w.nodes.map((n) => n ? { ...n, stencil: n.stencil?.slice() } : null);
-  const bodies = w.bodies.map((b) => ({ ...b, flex: b.flex ? { ...b.flex } : null }));
+  const bodies = w.bodies.map((b) => ({ ...b }));
   const trees = w.trees.map((t) => ({
     ...t,
     limbs: t.limbs.map((b) => ({ ...b })),
@@ -3542,8 +2855,6 @@ function rewind(w, conditions) {
   bodies.length = w.bodyCount;
   if (w.stats.fallen) w.woodRevision++;
   w.logs = [];
-  w.forkFrames = Array(w.forkCount).fill(null);
-  w.severed = new Uint8Array(w.forkCount);
   w.time = 0;
   w.tick = 0;
   w.ever = false;
@@ -3570,7 +2881,6 @@ function rewind(w, conditions) {
     burning: 0,
     ignited: 0,
     branches: 0,
-    brokenTips: 0,
     fallen: 0,
     spotted: 0,
     landed: 0,
@@ -3599,8 +2909,6 @@ function rewind(w, conditions) {
   for (let i = 1; i < nodes.length; i++) {
     const n = nodes[i];
     n.p = n.home;
-    n.emitter = null;
-    n.detached = 0;
     n.scorchX = n.scorchZ = 0;
     if (n.displaced) setStencil(n);
     n.remaining = 1;
@@ -3638,8 +2946,6 @@ function rewind(w, conditions) {
         false;
     b.age = b.rest = b.island = 0;
     b.fracture = null;
-    b.flex = null;
-    b.forks = null;
     b.M = M;
     b.prev = M;
     b.parent = b.baseParent;
@@ -4275,7 +3581,7 @@ function recordHeat(n) {
     n.history = new Float32Array(HISTORY * FRAME_SIZE);
     sim.trails.push(n);
   }
-  const p = n.emitter || n.p, h = n.history, k = (sim.tick % HISTORY) * FRAME_SIZE;
+  const p = n.p, h = n.history, k = (sim.tick % HISTORY) * FRAME_SIZE;
   h[k] = p[0];
   h[k + 1] = p[1];
   h[k + 2] = p[2];
@@ -4287,7 +3593,7 @@ function recordHeat(n) {
 function igniteFlare(n) {
   const rng = sim.fx;
   for (let i = 0; i < 8; i++) {
-    const p = add(n.emitter || n.p, radial(rng(0, tau), rng(.043, .18), rng(.05, .48)));
+    const p = add(n.p, radial(rng(0, tau), rng(.043, .18), rng(.05, .48)));
     sim.sparks.push({
       p,
       last: p.slice(),
@@ -4317,7 +3623,7 @@ function advanceEffects(dt) {
     if (heat <= .019) continue;
     if (rng() < dt * heat * (1.28 + .22 * n.height)) {
       const rad = .57 * n.r + .28;
-      const p = add(n.emitter || n.p, radial(rng(0, tau), n.r * .23, n.height * sqrt(n.flame) * .49));
+      const p = add(n.p, radial(rng(0, tau), n.r * .23, n.height * sqrt(n.flame) * .49));
       const strength = heat * n.r * (n.kind === 'litter' ? .34 : .63) * (.83 + n.wet);
       sim.puffs.push({
         p,
@@ -4333,7 +3639,7 @@ function advanceEffects(dt) {
     if (rng() < dt * heat * (sim.stats.energy > 300 ? .65 : 1.22)) {
       const leaf = (n.kind === 'needles' || n.kind === 'leaf') && rng() < .38;
       const p = add(
-        n.emitter || n.p,
+        n.p,
         radial(rng(0, tau), rng(.1, .71) * n.r, leaf ? .15 : rng(.15, .62) * n.height * n.flame),
       );
       const v = radial(rng(0, tau), rng(.13, .91), leaf ? rng(-.5, 1.14) : rng(1.51, 4.28));
@@ -4559,7 +3865,7 @@ function smokeAndLight() {
   const t = sim.time;
 
   for (const n of sim.active) {
-    const [x, y, z] = n.emitter || n.p;
+    const [x, y, z] = n.p;
     const flicker = .91 + .12 * sin(5.6 * t + n.phase * 3.) + .11 * sin(9.4 * t + n.phase) +
       .072 * sin(15.7 * t + n.phase * .76);
     const high = n.height * flicker * sqrt(n.flame);
@@ -4811,39 +4117,11 @@ void main(){
   int j=int(material.y+.5);
   mat3 M=mat3(1.);
   vec4 origin=vec4(0.);
-  vec3 bend=vec3(0.);
-  ivec2 pose=ivec2(6*(j&31),j>>5);
   if(j!=0){
-    // Both sides of a connected ring share its parent pose. The first
-    // vertex row travels with the child only after its collar fails.
-    if(type==1&&st.w<0.&&texelFetch(transforms,pose,0).w<.5){
-      int root=int(-st.w+.5);
-      pose=ivec2(6*(root&31),root>>5);
-    }
-    vec4 x=texelFetch(transforms,pose,0);
-    vec4 y=texelFetch(transforms,pose+ivec2(1,0),0);
-    vec4 z=texelFetch(transforms,pose+ivec2(2,0),0);
-    M=mat3(x.xyz,y.xyz,z.xyz);
-    bend=vec3(x.w,y.w,z.w);
-    origin=texelFetch(transforms,pose+ivec2(3,0),0);
+    M=mat3(texelFetch(transforms,ivec2(0,j),0).xyz,texelFetch(transforms,ivec2(1,j),0).xyz,texelFetch(transforms,ivec2(2,j),0).xyz);
+    origin=texelFetch(transforms,ivec2(3,j),0);
   }
   vec3 p=M*P+origin.xyz;
-  normal=M*N;
-  if(origin.w>1.5){
-    // Match the two bending modes in flexPoint. Apply the inverse
-    // transpose of the deformation gradient to the surface normal.
-    vec4 axis=texelFetch(transforms,pose+ivec2(4,0),0);
-    vec3 tail=texelFetch(transforms,pose+ivec2(5,0),0).xyz;
-    float s=dot(axis.xyz,P)+axis.w, u=clamp(s,0.,1.15);
-    float w=u*u*(1.5-.5*u);
-    vec3 displacement=bend+u*tail;
-    p+=w*displacement;
-    if(s>0.&&s<1.15){
-      vec3 gradient=M*axis.xyz;
-      vec3 tangent=(3.*u-1.5*u*u)*displacement+w*tail;
-      normal=normalize(normal-gradient*dot(tangent,normal)/max(.5,1.+dot(tangent,gradient)));
-    }
-  }
   int fuel=int(st.z+.5);
   thermal=texelFetch(condition,ivec2(fuel&127,fuel>>7),0);
   if(type==8){
@@ -4856,7 +4134,7 @@ void main(){
   if(type==1&&material.w<.039){
     float alive=1.-smoothstep(.49,.91,thermal.x);
     float radius=max(alive*.022,.004);
-    p+=normal*max(.0,radius-material.w);
+    p+=M*N*max(.0,radius-material.w);
   }
   if((type>=2&&type<=4)||type==9){
     if(thermal.x>.984){gl_Position=vec4(-2.,-2.,0.,1.);return;}
@@ -4866,7 +4144,7 @@ void main(){
     p.xz+=f*f*(type==9?2.:1.)*motion*(breeze*.53+vec2(.15,0.));
     p.y+=f*(.009+.004*length(breeze))*sin(p.z*3.+p.x*4.-4.*t);
   }
-  pos=p;localPos=P;mat=material;card=st;
+  pos=p;localPos=P;normal=M*N;mat=material;card=st;
   gl_Position=project(p);
 }
 `;
@@ -5539,15 +4817,10 @@ function drawTrunks() {
 
 // ── RENDER ──
 // The two state textures are the complete bridge from the solver to the mesh.
-// The first four texels hold a rigid transform. Active limbs reuse its
-// spare column components and two extra texels for their curved pose.
-// Pack 32 poses per row so even mixed broadleaf crowns stay within the
-// WebGL 2 texture height limit. Unmoving forests share identity poses.
-const matrices = new Float32Array(MAX_BODIES * 24);
-const twigMatrices = new Float32Array(MAX_FORKS * 24);
-const twigIdentity = I(), lastTwig = new Array(MAX_FORKS);
+// A body occupies four texels. One fuel texel stores depletion, glow, heat and water.
+const matrices = new Float32Array(MAX_BODIES * 16);
 const amounts = new Float32Array(MAX_NODES * 4);
-const transforms = texture(192, (MAX_BODIES + MAX_FORKS) / 32, { fmt: gl.RGBA32F, type: gl.FLOAT });
+const transforms = texture(4, MAX_BODIES, { fmt: gl.RGBA32F, type: gl.FLOAT });
 const condition = texture(128, 128, { fmt: gl.RGBA32F, type: gl.FLOAT });
 const drawGeometry = program(geomVS, geomFS), drawAir = program(fullVS, volumeFS);
 const drawShadow = program(
@@ -5612,26 +4885,16 @@ function uploadState() {
   let updated = false;
   for (let i = 0; i < sim.bodies.length; i++) {
     const b = sim.bodies[i], transform = b.M;
-    const f = b.flex, k0 = 24 * i;
-    const state = f ? 2 : b.free ? 1 : 0;
-    if (!f && lastPose[i] === transform && matrices[k0 + 15] === state) continue;
+    if (lastPose[i] === transform && matrices[16 * i + 15] === (b.free ? 1 : 0)) continue;
     lastPose[i] = transform;
     updated = true;
     for (let j = 0; j < 4; j++) {
-      const p = transform[j], k = k0 + j * 4;
+      const p = transform[j], k = i * 16 + j * 4;
       matrices[k] = p[0];
       matrices[k + 1] = p[1];
       matrices[k + 2] = p[2];
     }
-    matrices[k0 + 15] = state;
-    if (f) {
-      for (let j = 0; j < 3; j++) {
-        matrices[k0 + 3 + 4 * j] = f.bend[j];
-        matrices[k0 + 16 + j] = f.projection[j];
-        matrices[k0 + 20 + j] = f.tail[j];
-      }
-      matrices[k0 + 19] = f.origin;
-    }
+    matrices[16 * i + 15] = b.free ? 1 : 0;
   }
   for (let i = 1; i < sim.nodes.length; i++) {
     const n = sim.nodes[i], k = i * 4;
@@ -5640,36 +4903,12 @@ function uploadState() {
     amounts[k + 2] = n.temp;
     amounts[k + 3] = n.wet;
   }
-  function copy(tex, w, h, data, row = 0) {
+  function copy(tex, w, h, data) {
     gl.activeTexture(gl.TEXTURE0 + tex.slot);
     gl.bindTexture(gl.TEXTURE_2D, tex.tex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, w, h, gl.RGBA, gl.FLOAT, data);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, data);
   }
-  if (updated) copy(transforms, 192, ceil(sim.bodies.length / 32), matrices);
-  let first = Infinity, last = -1;
-  for (let i = 0; i < sim.forkCount; i++) {
-    const m = sim.forkFrames[i] || twigIdentity;
-    if (lastTwig[i] === m) continue;
-    lastTwig[i] = m;
-    twigMatrices[24 * i + 3] = sim.severed[i];
-    first = min(first, i >> 5);
-    last = max(last, i >> 5);
-    for (let c = 0; c < 4; c++) {
-      const p = m[c], k = 24 * i + 4 * c;
-      twigMatrices[k] = p[0];
-      twigMatrices[k + 1] = p[1];
-      twigMatrices[k + 2] = p[2];
-    }
-  }
-  if (last >= 0) {
-    copy(
-      transforms,
-      192,
-      last - first + 1,
-      twigMatrices.subarray(first * 32 * 24),
-      MAX_BODIES / 32 + first,
-    );
-  }
+  if (updated) copy(transforms, 4, sim.bodies.length, matrices);
   copy(condition, 128, ceil(sim.nodes.length / 128), amounts);
   for (let i = 0; i < 14; i++) ringData.set(sim.rings[i] || [0, 0, -5, 1], 4 * i);
 }
@@ -6845,18 +6084,19 @@ const highlights = (() => {
 // ── CLOSE-UP ──
 // Optional camera bookmark for a seeded impact. Only the view and playback
 // speed are specified here. The normal solver runs from tick zero, including
-// heat transport, contact and the individual failures inside the branch.
+// heat transport, branch release and the landing of the intact limb.
 let impactView = null;
 const shotBar = el('impactView'), shotText = el('impactStatus');
 function impactCamera(mirror) {
   const t = sim.tick;
-  const fall = sm(2213, 2241, t), drop = sm(2235, 2268, t);
-  const focus = [-7.47 + .27 * drop, 6.17 - 3.83 * fall - .57 * drop, 9.3];
+  const fall = sm(2212, 2241, t), drop = sm(2236, 2263, t);
+  const focus = [-7.17 + .32 * drop, 5.99 - 3.31 * fall - .65 * drop, 9.39 + .22 * drop];
   const { yaw, pitch, zoom } = cameraState;
+  const dx = -.44, dz = -1.8;
   const eye = add(focus, [
-    .23 * cos(yaw) - 2.39 * sin(yaw),
-    -.34 + .58 * drop - 2.4 * pitch,
-    -2.39 * cos(yaw) - .23 * sin(yaw),
+    dx * cos(yaw) + dz * sin(yaw),
+    .12 + .37 * drop - 1.85 * pitch,
+    dz * cos(yaw) - dx * sin(yaw),
   ]);
   eye[1] = max(eye[1], .12 + height(eye[0], eye[2]));
   const forward = unit(sub(focus, eye)), right = unit(cross(forward, UP)), up = cross(right, forward);
@@ -6868,7 +6108,7 @@ function impactCamera(mirror) {
     right,
     up,
     forward,
-    focal: Math.round(2.39 * (56 + 8 * fall + 16 * drop)) * zoom,
+    focal: Math.round(hypot(dx, dz) * (61 + 10 * fall + 10 * drop)) * zoom,
     field,
     rain: sim.env.rain,
     breeze: [sim.windX, sim.windZ],
